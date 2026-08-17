@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>セクター間資金フロー ── 有向ネットワーク</title>
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+
+<!-- 単体版。playbench の flow.html と同じ flow-engine.js / flow-app.js /
+     flow.css を読む。違いはこの器だけで、あちらは site.css の上に載る。
+     こちらは色の変数を自前で定義する。 -->
+<style>
+:root {
+  --paper: #000; --sheet: #0e0e0e; --ink: #f2f2f2; --ink-mid: #b5b5b5;
+  --ink-mute: #8c8c8c; --rule: #303030; --rule-soft: #1d1d1d;
+  --vermilion: #e8815f; --vermilion-dim: rgba(232,129,95,.16); --indigo: #82b4da;
+  --serif: "Hiragino Mincho ProN", "Yu Mincho", YuMincho, "Noto Serif JP", serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Noto Sans Mono", monospace;
+  --measure: 36rem; --sheet-w: 64rem;
+  --s1: .35rem; --s2: .7rem; --s3: 1.1rem; --s4: 1.7rem; --s5: 2.6rem; --s6: 4rem;
+}
+:root[data-theme="light"] {
+  --paper: #fff; --sheet: #fafafa; --ink: #141414; --ink-mid: #4a4a4a;
+  --ink-mute: #767676; --rule: #d6d6d6; --rule-soft: #e8e8e8;
+  --vermilion: #b03a24; --vermilion-dim: rgba(176,58,36,.13); --indigo: #2b4c6f;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--paper); }
+body {
+  margin: 0; color: var(--ink); background: var(--paper);
+  font-family: var(--serif); font-size: 16px; line-height: 1.85;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--vermilion); outline-offset: 3px; }
+.sheet { width: min(100% - 2.5rem, var(--sheet-w)); margin-inline: auto; }
+.band {
+  display: flex; align-items: baseline; gap: var(--s3);
+  border-bottom: 1px solid var(--rule); padding-bottom: var(--s2);
+  margin-block: var(--s5) var(--s3);
+}
+.band__t { font-size: 1.15rem; font-weight: normal; margin: 0; }
+.band__n { flex: 1; }
+.tag {
+  font-family: var(--mono); font-size: .68rem; letter-spacing: .16em;
+  text-transform: uppercase; color: var(--ink-mute);
+}
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.lead { max-width: var(--measure); font-size: 1.02rem; }
+p { max-width: var(--measure); }
+.blank { color: var(--ink-mute); font-size: .9rem; font-style: italic; }
+.btn {
+  display: inline-flex; align-items: center; gap: .4rem;
+  font-family: var(--mono); font-size: .76rem; letter-spacing: .08em;
+  color: var(--ink); background: none; border: 1px solid var(--rule);
+  padding: .4rem .9rem; cursor: pointer;
+}
+.btn:hover { border-color: var(--ink-mid); }
+.btn:disabled { opacity: .45; cursor: default; }
+.grid { border-collapse: collapse; width: 100%; }
+.grid th, .grid td {
+  border-bottom: 1px solid var(--rule-soft); padding: .35rem .5rem;
+  text-align: left; font-weight: normal; vertical-align: baseline;
+}
+.grid th { color: var(--ink-mute); font-family: var(--mono); font-size: .68rem; letter-spacing: .08em; }
+.grid__wrap { overflow-x: auto; }
+.grid__n { color: var(--ink); }
+.grid__by { color: var(--ink-mute); }
+.grid__foot { color: var(--ink-mute); font-size: .8rem; max-width: var(--measure); }
+.colophon { border-top: 1px solid var(--rule); margin-top: var(--s6); padding-block: var(--s4) var(--s6); }
+.colophon p { color: var(--ink-mute); font-size: .84rem; }
+.ctl {
+  font-family: var(--mono); font-size: .72rem; color: var(--ink-mid);
+  background: none; border: 1px solid var(--rule); padding: .25rem .6rem; cursor: pointer;
+}
+</style>
+<link rel="stylesheet" href="flow.css">
+</head>
+<body>
+
+<main>
+
+<section class="sheet">
+  <div class="band">
+    <h1 class="band__t">セクター間資金フロー</h1>
+    <span class="band__n"></span>
+    <span class="tag">directed network</span>
+    <button class="ctl" type="button" id="theme">白 / 黒</button>
+  </div>
+
+  <p class="lead">
+    日本株の業種間で、どこからどこへ資金が移っているかを、
+    日次の売買代金から推定して有向ネットワークとして描きます。
+    記述的な構造可視化だけが目的で、予測もシグナルもウェイトも出しません。
+  </p>
+
+  <p>
+    つながりの<em>大きさ</em>を Diebold-Yilmaz の一般化予測誤差分散分解で、
+    <em>符号</em>を Pesaran-Shin の一般化インパルス応答で測ります。
+    分散分解は二乗量なので符号が落ちる ── だから両方を併用します。
+    詳しい前提と留保は
+    <a href="../docs/sector_flow_network_handoff_v3.md">引き継ぎ仕様 v3</a> に、
+    実装が式どおりであることの確認は
+    <code>test/engine-check.js</code> にあります。
+  </p>
+
+  <p>
+    このページはデータを持っていません。手元の売買代金パネルを CSV で渡すと、
+    その場で読んで、その場で計算します。ファイルはどこにも送りません。
+  </p>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">データを読み込む</h2><span class="band__n"></span></div>
+  <div id="flow-load"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">推定の条件</h2><span class="band__n"></span></div>
+  <div id="flow-params"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">有向ネットワーク</h2><span class="band__n"></span></div>
+  <p>
+    矢印は資金の向き（追随側から先導側へ）で、リードラグの矢印とは逆を向きます。
+    描くのは、ペアワイズ純連結度が「交差ラグなし」の帰無分布を FDR 補正後に超え、
+    かつ累積インパルス応答が符号ゲートより負であるペアだけです。
+  </p>
+  <div id="flow-net"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">ペアごとの内訳</h2><span class="band__n"></span></div>
+  <div id="flow-edges"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">総連結度の推移</h2><span class="band__n"></span></div>
+  <p>
+    実装の検査です。危機時に総連結度が上がることは Diebold-Yilmaz 系の実証で
+    もっとも頑健な現象なので、2020年3月あたりで持ち上がらないなら、
+    その手前 ── たいていは変数構築 ── が間違っています（仕様書 §9 ゲート4）。
+  </p>
+  <div id="flow-tci"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">連結度表</h2><span class="band__n"></span></div>
+  <div id="flow-table"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">矢印が言っていないこと</h2><span class="band__n"></span></div>
+  <ol class="fl-caveat">
+    <li><strong>資金は保存量ではありません。</strong>
+      推定しているのは代替の関係で、負の応答を代替と読むという前提のうえに
+      矢印を引いています。前提つきの推定であって、実測フローではありません。</li>
+    <li><strong>インパルス応答は線形です。</strong>
+      矢印はショックの符号に対して対称な条件付き応答パターンであって、
+      個々の局面で実際に資金が動いた向きではありません。</li>
+    <li><strong>「先導方向」と「資金の流れの方向」は別物です。</strong>
+      a が b を先導し b が負に応答するなら、リードラグは a → b、資金は b → a。
+      表は両方を別の列に持っています。</li>
+    <li><strong>行正規化は向きを作ってしまいます。</strong>
+      動学がまったくない3変数のホワイトノイズでも、行和が違うというだけで
+      net = 1/30 ≒ 3.3pp が出ます。方向判定はスカラー正規化で行っています。</li>
+    <li><strong>ゲートが防いでいるのは偏りではなく推定誤差です。</strong>
+      スカラー正規化のもとでは交差ラグが無ければ母集団の net は厳密に 0 なので、
+      帰無分布の幅は純粋に推定誤差で、窓長の平方根に反比例します。
+      矢印が出ないことは「関係が無い」ではありません。</li>
+    <li><strong>市場合計に対する残差化は機械的な負相関を入れます。</strong>
+      おおむね −1/(N−1)。17業種で約 −0.06、33業種で約 −0.03。</li>
+    <li><strong>予測ではありません。</strong>
+      H は測定のスケールであって、予測期間ではありません。</li>
+  </ol>
+</section>
+
+</main>
+
+<footer class="sheet colophon">
+  <p>投資助言ではありません。</p>
+  <p>読み込んだファイルはブラウザから外に出ません。</p>
+</footer>
+
+<script>
+/* 白と黒の切り替えだけ。playbench 側と同じく、既定は黒。 */
+(function () {
+  try {
+    var s = localStorage.getItem('pb-theme');
+    if (s) document.documentElement.setAttribute('data-theme', s);
+  } catch (e) {}
+  document.addEventListener('click', function (e) {
+    if (!e.target.closest || !e.target.closest('#theme')) return;
+    var dark = document.documentElement.getAttribute('data-theme') !== 'light';
+    if (dark) document.documentElement.setAttribute('data-theme', 'light');
+    else document.documentElement.removeAttribute('data-theme');
+    try {
+      dark ? localStorage.setItem('pb-theme', 'light') : localStorage.removeItem('pb-theme');
+    } catch (e2) {}
+  });
+})();
+</script>
+<script src="flow-engine.js"></script>
+<script src="flow-app.js"></script>
+</body>
+</html>

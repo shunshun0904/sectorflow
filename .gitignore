@@ -1,0 +1,15 @@
+# 認証情報。絶対に入れない
+.env
+jquants_schema.json          # probe の実測結果。パスは環境依存なので各自で作る
+
+node_modules/
+dist/
+__pycache__/
+*.pyc
+*.tmp.js
+
+# 取得したデータは Drive 側に置く。リポジトリには入れない。
+# J-Quants の第三者提供の可否が未確認（仕様書 §10）なので、
+# 公開リポジトリに市場データを置かないこと。
+*.parquet
+*.csv

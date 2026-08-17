@@ -1,0 +1,927 @@
+"""
+J-Quants API (V2) データ取得層
+==============================
+
+セクター間資金フロー有向ネットワーク プロジェクト用。
+取得したデータを Google Drive 同期フォルダ配下に parquet で蓄積する。
+
+認証情報の扱い
+--------------
+API キーはコードにもドキュメントにも書かない。環境変数から読む。
+
+    export JQUANTS_API_KEY="..."          # macOS / Linux
+    setx JQUANTS_API_KEY "..."            # Windows
+
+または同ディレクトリの .env（.gitignore 必須）:
+
+    JQUANTS_API_KEY=...
+
+メールアドレスとパスワードは V2 では使わない。ダッシュボードで API キーを
+発行するときだけのもので、このスクリプトには渡さないし、渡す口も無い。
+
+★ 実行前に必ず確認すべき項目（未検証）
+--------------------------------------
+本モジュールは実 API に対して一度も実行されていない。以下は公式ドキュメント
+ベースの記述であり、実レスポンスとの突合が済んでいない。
+最初に必ず `python jquants_fetch.py probe` を実行し、下の定数を実物に
+合わせること。probe は候補パスを順に叩いて、通ったものを教えてくれる。
+
+  1. BASE_URL              : ベース URL
+  2. ENDPOINTS             : 各エンドポイントのパス
+  3. COLUMNS               : レスポンスのカラム名（特に売買代金 = "Va"）
+  4. RESULT_KEY            : レスポンス JSON のうちデータ本体が入るキー名
+  5. PAGINATION_KEY        : ページネーションのキー名
+  6. レート制限の具体値     : プランごとに異なる。429 の挙動を実測すること
+
+使い方（仕様書 §9 のフェーズに対応）
+------------------------------------
+    python jquants_fetch.py probe                       # フェーズ1
+    python jquants_fetch.py month  --root <Drive> --year 2026 --month 7
+    python jquants_fetch.py master --root <Drive> --from 2016-01-01
+    python jquants_fetch.py bulk   --root <Drive> --from 2016 --to 2026
+    python jquants_fetch.py panel  --root <Drive> --sector sector17
+    python jquants_fetch.py csv    --root <Drive> --out panel.csv
+
+最後の csv が、ブラウザ側（web/index.html）に食わせる形の CSV を書き出す。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import requests
+
+# ---------------------------------------------------------------------------
+# 要検証の定数（probe の出力に合わせて修正すること）
+# ---------------------------------------------------------------------------
+
+BASE_URL = "https://api.jquants.com"
+
+ENDPOINTS = {
+    "daily_quotes": "/v2/equities/bars/daily",
+    "master": "/v2/equities/master",
+    "short_ratio": "/v2/markets/short-ratio",
+    # 信用取引週末残高。スタンダードで10年前まで使える（仕様書 §3.2）。
+    # パスは未確認。probe の候補で当てること。
+    "margin_weekly": "/v2/markets/weekly-margin-interest",
+}
+
+# probe が順に試す候補。当たったものを --write-config で保存できる。
+# ここに並べているのは「試す価値がある綴り」であって、
+# どれが正しいかを知っているわけではない。
+ENDPOINT_CANDIDATES = {
+    "daily_quotes": [
+        "/v2/equities/bars/daily",
+        "/v2/prices/daily_quotes",
+        "/v2/equities/daily_quotes",
+    ],
+    "master": [
+        "/v2/equities/master",
+        "/v2/listed/info",
+        "/v2/equities/listed",
+    ],
+    "short_ratio": [
+        "/v2/markets/short-ratio",
+        "/v2/markets/short_selling",
+        "/v2/markets/short-selling",
+    ],
+    "margin_weekly": [
+        "/v2/markets/weekly-margin-interest",
+        "/v2/markets/weekly_margin_interest",
+        "/v2/markets/margin-interest",
+    ],
+}
+
+# レスポンス JSON のデータ本体キー。エンドポイントごとに異なる可能性がある。
+RESULT_KEY = {
+    "daily_quotes": None,   # None = 自動判定（リスト値を持つ唯一のキーを探す）
+    "master": None,
+    "short_ratio": None,
+    "margin_weekly": None,
+}
+
+PAGINATION_KEY = "pagination_key"
+
+COLUMNS = {
+    "date": "Date",
+    "code": "Code",
+    "turnover": "Va",     # 売買代金。V1 の TurnoverValue に相当（要突合）
+    "volume": "Vo",
+    "close": "C",
+    "sector17": "Sector17Code",   # master 側。V2 で短縮されている可能性あり
+    "sector33": "Sector33Code",
+}
+
+TIMEOUT = 60
+MAX_RETRY = 6
+
+CONFIG_NAME = "jquants_schema.json"
+
+
+# ---------------------------------------------------------------------------
+# 認証と HTTP
+# ---------------------------------------------------------------------------
+
+def get_api_key() -> str:
+    """環境変数または .env から API キーを読む。コードに直接書かないこと。"""
+    key = os.environ.get("JQUANTS_API_KEY")
+    if key:
+        return key.strip()
+
+    env_path = Path(__file__).with_name(".env")
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("JQUANTS_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+
+    raise RuntimeError(
+        "JQUANTS_API_KEY が見つかりません。\n"
+        "  export JQUANTS_API_KEY='...'   (macOS / Linux)\n"
+        "  setx JQUANTS_API_KEY \"...\"     (Windows、開き直しが要る)\n"
+        "か、このファイルと同じ場所に .env を置いてください（.gitignore 必須）。"
+    )
+
+
+def load_config() -> None:
+    """probe --write-config が書いた実測スキーマがあれば読み込む。
+
+    ここで上書きするのは「実際に叩いて通った」パスとキーだけ。
+    無ければ上の既定値のまま動く（＝未検証のまま動く）ので、
+    最初に probe を通すこと。
+    """
+    p = Path(__file__).with_name(CONFIG_NAME)
+    if not p.exists():
+        return
+    cfg = json.loads(p.read_text(encoding="utf-8"))
+    global BASE_URL, PAGINATION_KEY
+    BASE_URL = cfg.get("base_url", BASE_URL)
+    PAGINATION_KEY = cfg.get("pagination_key", PAGINATION_KEY)
+    ENDPOINTS.update(cfg.get("endpoints", {}))
+    RESULT_KEY.update(cfg.get("result_key", {}))
+    COLUMNS.update(cfg.get("columns", {}))
+    print(f"[config] {p.name} を読み込みました（{cfg.get('probed_at', '?')} 時点）")
+
+
+def _request(path: str, params: dict | None = None,
+             raise_on_error: bool = True) -> dict | None:
+    """GET 一発。429 / 5xx は指数バックオフで再試行する。
+
+    raise_on_error=False なら 4xx で例外を投げずに None を返す。
+    probe が候補パスを総当たりするときに使う。
+    """
+    url = BASE_URL + path
+    headers = {"x-api-key": get_api_key()}
+    wait = 1.0
+
+    for attempt in range(MAX_RETRY):
+        r = requests.get(url, headers=headers, params=params, timeout=TIMEOUT)
+
+        if r.status_code == 200:
+            return r.json()
+
+        if r.status_code in (429, 500, 502, 503, 504):
+            retry_after = r.headers.get("Retry-After")
+            sleep = float(retry_after) if retry_after else wait
+            print(f"  [{r.status_code}] {sleep:.0f}秒待機して再試行 "
+                  f"({attempt + 1}/{MAX_RETRY})")
+            time.sleep(sleep)
+            wait = min(wait * 2, 120)
+            continue
+
+        if not raise_on_error:
+            return None
+
+        # 認証エラーだけは、何が起きているか分かる形で出す
+        if r.status_code in (401, 403):
+            raise RuntimeError(
+                f"{r.status_code} {url}\n"
+                "API キーが違うか、プランで使えないエンドポイントです。\n"
+                "ダッシュボードでキーを再発行して、環境変数を入れ直してください。\n"
+                f"{r.text[:300]}"
+            )
+        raise RuntimeError(f"{r.status_code} {url}\n{r.text[:500]}")
+
+    raise RuntimeError(f"再試行上限に到達: {url}")
+
+
+def _extract_records(payload: dict, dataset: str) -> list[dict]:
+    """レスポンス JSON からデータ本体のリストを取り出す。"""
+    key = RESULT_KEY.get(dataset)
+    if key is not None:
+        return payload[key]
+
+    candidates = [
+        k for k, v in payload.items()
+        if isinstance(v, list) and k != PAGINATION_KEY
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError(
+            f"データ本体のキーを自動判定できません: {list(payload.keys())}\n"
+            f"RESULT_KEY['{dataset}'] を明示的に設定してください。"
+        )
+    return payload[candidates[0]]
+
+
+def fetch_paginated(dataset: str, params: dict) -> pd.DataFrame:
+    """ページネーションを追い切って 1 つの DataFrame にまとめる。"""
+    path = ENDPOINTS[dataset]
+    records: list[dict] = []
+    p = dict(params)
+
+    while True:
+        payload = _request(path, p)
+        records.extend(_extract_records(payload, dataset))
+        token = payload.get(PAGINATION_KEY)
+        if not token:
+            break
+        p[PAGINATION_KEY] = token
+
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
+# 最初に必ず実行するもの（仕様書 §9 フェーズ1）
+# ---------------------------------------------------------------------------
+
+def probe_schema(sample_date: str | None = None,
+                 write_config: bool = False) -> dict:
+    """候補パスを順に叩いて、通ったものとカラム名を報告する。
+
+    **他のどの関数よりも先にこれを実行すること。**
+    ここが合っていないまま10年分を回すと、全部やり直しになる。
+
+    --write-config を付けると、通った組み合わせを jquants_schema.json に
+    書き出す。以後の実行はそれを読む。認証情報は書き込まない。
+    """
+    if sample_date is None:
+        # 直近の平日。祝日なら空が返るので、数日ぶん試す
+        d = date.today() - timedelta(days=1)
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        sample_date = d.isoformat()
+
+    print(f"サンプル日: {sample_date}")
+    print(f"BASE_URL  : {BASE_URL}")
+    print()
+
+    found: dict[str, dict] = {}
+
+    for dataset in ("daily_quotes", "master", "short_ratio", "margin_weekly"):
+        print("=" * 72)
+        print(f"[{dataset}]")
+        cands = ENDPOINT_CANDIDATES.get(dataset, [ENDPOINTS[dataset]])
+
+        for path in cands:
+            # 日付パラメータの名前も実装差がありうるので、素直に date で試す
+            for params in ({"date": sample_date}, {}):
+                try:
+                    raw = _request(path, params, raise_on_error=False)
+                except RuntimeError as exc:
+                    print(f"  {path} {params} … {exc}")
+                    continue
+                if raw is None:
+                    print(f"  {path} {params} … 通らず")
+                    continue
+
+                print(f"  ✅ {path}  params={params}")
+                print(f"     トップレベルのキー: {list(raw.keys())}")
+                try:
+                    df = pd.DataFrame(_extract_records(raw, dataset))
+                except RuntimeError as exc:
+                    print(f"     本体キーの判定に失敗: {exc}")
+                    break
+
+                body_key = RESULT_KEY.get(dataset) or next(
+                    (k for k, v in raw.items()
+                     if isinstance(v, list) and k != PAGINATION_KEY), None)
+
+                print(f"     行数: {len(df)}")
+                print("     カラム:")
+                for c in df.columns:
+                    ex = df[c].iloc[0] if len(df) else None
+                    print(f"       {c:<24} {str(df[c].dtype):<10} 例: {ex!r}")
+
+                found[dataset] = {
+                    "path": path,
+                    "params": params,
+                    "result_key": body_key,
+                    "columns": list(df.columns),
+                    "rows": len(df),
+                    "has_pagination": PAGINATION_KEY in raw,
+                }
+                break
+            if dataset in found:
+                break
+
+        if dataset not in found:
+            print(f"  ❌ どの候補も通りませんでした: {cands}")
+
+    print("=" * 72)
+
+    # 売買代金カラムの当たりを付ける。ゲート1はここが要
+    if "daily_quotes" in found:
+        cols = found["daily_quotes"]["columns"]
+        guess = [c for c in cols
+                 if c in ("Va", "TurnoverValue", "Turnover", "Value")]
+        print(f"売買代金らしいカラム: {guess or '見つからず ← COLUMNS を手で直すこと'}")
+        if guess:
+            COLUMNS["turnover"] = guess[0]
+
+    if "master" in found:
+        cols = found["master"]["columns"]
+        for key, pats in (("sector17", ("Sector17Code", "Sector17", "S17")),
+                          ("sector33", ("Sector33Code", "Sector33", "S33"))):
+            hit = [c for c in cols if c in pats]
+            print(f"{key} らしいカラム: {hit or '見つからず'}")
+            if hit:
+                COLUMNS[key] = hit[0]
+
+    if write_config and found:
+        cfg = {
+            "probed_at": datetime.now().isoformat(timespec="seconds"),
+            "base_url": BASE_URL,
+            "pagination_key": PAGINATION_KEY,
+            "endpoints": {k: v["path"] for k, v in found.items()},
+            "result_key": {k: v["result_key"] for k, v in found.items()},
+            "columns": dict(COLUMNS),
+        }
+        p = Path(__file__).with_name(CONFIG_NAME)
+        p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\n書き出しました: {p}（認証情報は含みません）")
+
+    missing = [d for d in ENDPOINT_CANDIDATES if d not in found]
+    if missing:
+        print(f"\n⚠ ゲート1は未通過です。通らなかったもの: {missing}")
+        print("  ここが合っていないまま先へ進むと、10年分の取得をやり直すことになります。")
+    else:
+        print("\n✅ ゲート1: 全エンドポイントが取得できました。")
+
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 保存先のレイアウト
+# ---------------------------------------------------------------------------
+
+def storage_paths(root: str | Path) -> dict[str, Path]:
+    """Google Drive 同期フォルダ配下のディレクトリ構成を作る。
+
+    root には Drive for Desktop でマウントされたローカルパスを渡す。
+    例) macOS: ~/Library/CloudStorage/GoogleDrive-<mail>/My Drive/jquants
+        Windows: G:/マイドライブ/jquants
+        Colab  : /content/drive/MyDrive/jquants
+    """
+    root = Path(root).expanduser()
+    paths = {
+        "root": root,
+        "raw_quotes": root / "raw" / "daily_quotes",
+        "raw_master": root / "raw" / "master",
+        "raw_short": root / "raw" / "short_ratio",
+        "raw_margin": root / "raw" / "margin_weekly",
+        "interim": root / "interim",
+        "processed": root / "processed",
+        "meta": root / "meta",
+    }
+    for p in paths.values():
+        p.mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def _month_file(dirpath: Path, year: int, month: int) -> Path:
+    return dirpath / f"year={year}" / f"{year}-{month:02d}.parquet"
+
+
+def _year_file(dirpath: Path, year: int) -> Path:
+    return dirpath / f"year={year}" / f"{year}.parquet"
+
+
+def write_month(df: pd.DataFrame, dirpath: Path, year: int, month: int) -> Path:
+    """月次ファイルとして書き出す（既存があればマージして重複排除）。
+
+    Drive for Desktop は部分更新できずファイル全体を再アップロードするため、
+    進行中の年は月次に分割しておく。年次1ファイルに日次追記すると
+    毎日ファイル全体を上げ直すことになる。
+    """
+    path = _month_file(dirpath, year, month)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    if path.exists():
+        old = pd.read_parquet(path)
+        df = pd.concat([old, df], ignore_index=True)
+
+    subset = [c for c in (COLUMNS["date"], COLUMNS["code"]) if c in df.columns]
+    if subset:
+        df = df.drop_duplicates(subset=subset, keep="last")
+
+    df.to_parquet(path, index=False, compression="zstd")
+    return path
+
+
+def compact_year(dirpath: Path, year: int, delete_months: bool = False) -> Path:
+    """確定した年の月次ファイルを年次1ファイルにまとめる。
+
+    年が明けたら実行する。以後そのファイルは書き換えないので
+    Drive の再アップロードが発生しなくなる。
+    """
+    ydir = dirpath / f"year={year}"
+    months = sorted(ydir.glob(f"{year}-*.parquet"))
+    if not months:
+        raise FileNotFoundError(f"月次ファイルがありません: {ydir}")
+
+    df = pd.concat([pd.read_parquet(p) for p in months], ignore_index=True)
+    subset = [c for c in (COLUMNS["date"], COLUMNS["code"]) if c in df.columns]
+    if subset:
+        df = df.drop_duplicates(subset=subset, keep="last")
+
+    out = _year_file(dirpath, year)
+    df.to_parquet(out, index=False, compression="zstd")
+
+    if delete_months:
+        for p in months:
+            p.unlink()
+    return out
+
+
+def log_fetch(meta_dir: Path, record: dict) -> None:
+    """取得ログを追記する。何をいつ取ったかを必ず残す。"""
+    record = {"ts": datetime.now().isoformat(timespec="seconds"), **record}
+    with (meta_dir / "fetch_log.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# 取得ジョブ
+# ---------------------------------------------------------------------------
+
+def business_days(start: str, end: str) -> list[str]:
+    """営業日カレンダーは別途取得すべきだが、暫定で平日を返す。
+
+    土日は API が空を返すだけなので実害はないが、リクエスト数が
+    約 1.4 倍になる。取引カレンダーのエンドポイントを確認したら
+    そちらに差し替えること。
+    """
+    d0 = datetime.strptime(start, "%Y-%m-%d").date()
+    d1 = datetime.strptime(end, "%Y-%m-%d").date()
+    out = []
+    d = d0
+    while d <= d1:
+        if d.weekday() < 5:
+            out.append(d.isoformat())
+        d += timedelta(days=1)
+    return out
+
+
+def _already_have(paths: dict, year: int, month: int) -> set[str]:
+    """その月について既に取れている日付。再実行を安くする。
+
+    10年分を回すと途中で必ず落ちる。落ちたところから続けられないと、
+    そのたびに最初からになる。
+    """
+    f = _month_file(paths["raw_quotes"], year, month)
+    if not f.exists():
+        f2 = _year_file(paths["raw_quotes"], year)
+        if not f2.exists():
+            return set()
+        f = f2
+    try:
+        col = COLUMNS["date"]
+        got = pd.read_parquet(f, columns=[col])[col].astype(str)
+        return set(got.str.slice(0, 10))
+    except Exception:
+        return set()
+
+
+def fetch_daily_quotes_range(
+    root: str | Path,
+    start: str,
+    end: str,
+    sleep: float = 0.2,
+    verbose: bool = True,
+    skip_existing: bool = True,
+) -> None:
+    """株価四本値を日付ループで取得し、月次 parquet に蓄積する。
+
+    途中で落ちても、既に書けている月次ファイルは残る。
+    再実行すると、既に取れている日は飛ばす（skip_existing）。
+    飛ばさない設定でも write_month が重複排除するので冪等に動く。
+    """
+    paths = storage_paths(root)
+    days = business_days(start, end)
+    buf: dict[tuple[int, int], list[pd.DataFrame]] = {}
+    seen_cache: dict[tuple[int, int], set[str]] = {}
+    n_skip = 0
+
+    for i, d in enumerate(days, 1):
+        y, m = int(d[:4]), int(d[5:7])
+
+        if skip_existing:
+            if (y, m) not in seen_cache:
+                seen_cache[(y, m)] = _already_have(paths, y, m)
+            if d in seen_cache[(y, m)]:
+                n_skip += 1
+                continue
+
+        df = fetch_paginated("daily_quotes", {"date": d})
+        if verbose and i % 20 == 0:
+            print(f"  {i}/{len(days)}  {d}  {len(df)}行")
+        if not df.empty:
+            buf.setdefault((y, m), []).append(df)
+
+        # 月が変わったら書き出してメモリを解放する
+        nxt = days[i] if i < len(days) else None
+        if (nxt is None or (int(nxt[:4]), int(nxt[5:7])) != (y, m)) and (y, m) in buf:
+            merged = pd.concat(buf.pop((y, m)), ignore_index=True)
+            path = write_month(merged, paths["raw_quotes"], y, m)
+            log_fetch(paths["meta"], {
+                "dataset": "daily_quotes", "year": y, "month": m,
+                "rows": len(merged), "path": str(path),
+            })
+            if verbose:
+                print(f"  -> {path.name} ({len(merged)}行)")
+
+        time.sleep(sleep)
+
+    if verbose and n_skip:
+        print(f"  （既に取れていた {n_skip} 日は飛ばしました）")
+
+
+def fetch_simple_range(
+    dataset: str,
+    root: str | Path,
+    start: str,
+    end: str,
+    sleep: float = 0.3,
+    verbose: bool = True,
+) -> None:
+    """業種別空売り比率・信用取引週末残高を期間で取る。
+
+    日次ループではなく from/to を投げられるなら1回で済むが、
+    パラメータ名が未確認なので、まず from/to を試して、
+    駄目なら日付ループに落とす。
+    """
+    paths = storage_paths(root)
+    key = {"short_ratio": "raw_short", "margin_weekly": "raw_margin"}[dataset]
+    outdir = paths[key]
+
+    for params in ({"from": start, "to": end}, {"date": None}):
+        if params.get("date", "x") is None:
+            break
+        try:
+            df = fetch_paginated(dataset, params)
+        except RuntimeError as exc:
+            if verbose:
+                print(f"  {params} は通らず: {exc}")
+            continue
+        if not df.empty:
+            col = COLUMNS["date"]
+            df["_y"] = df[col].astype(str).str.slice(0, 4).astype(int)
+            for y, g in df.groupby("_y"):
+                p = _year_file(outdir, int(y))
+                p.parent.mkdir(parents=True, exist_ok=True)
+                g.drop(columns=["_y"]).to_parquet(p, index=False, compression="zstd")
+                log_fetch(paths["meta"], {"dataset": dataset, "year": int(y),
+                                          "rows": len(g), "path": str(p)})
+                if verbose:
+                    print(f"  -> {p} ({len(g)}行)")
+            return
+
+    # 日付ループに落とす
+    if verbose:
+        print(f"  {dataset}: 期間指定が通らないので日付ループにします")
+    frames = []
+    for d in business_days(start, end):
+        try:
+            df = fetch_paginated(dataset, {"date": d})
+        except RuntimeError:
+            continue
+        if not df.empty:
+            frames.append(df)
+        time.sleep(sleep)
+    if frames:
+        allg = pd.concat(frames, ignore_index=True)
+        col = COLUMNS["date"]
+        allg["_y"] = allg[col].astype(str).str.slice(0, 4).astype(int)
+        for y, g in allg.groupby("_y"):
+            p = _year_file(outdir, int(y))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            g.drop(columns=["_y"]).to_parquet(p, index=False, compression="zstd")
+            if verbose:
+                print(f"  -> {p} ({len(g)}行)")
+
+
+def fetch_master_snapshots(
+    root: str | Path,
+    dates: list[str],
+    sleep: float = 0.2,
+    verbose: bool = True,
+) -> pd.DataFrame:
+    """上場銘柄一覧を指定日について取得し、変更差分だけを保存する。
+
+    **株価より優先度が高い**（仕様書 §9 フェーズ3-1）。
+    業種変更・上場廃止は後から復元できない。
+
+    日次スナップショットをそのまま並べると 1GB 近くになる。
+    中身はほぼ同一なので、業種コード等が変わった行だけを
+    「いつ何が何に変わったか」として持つ。
+    """
+    paths = storage_paths(root)
+    frames = []
+    prev: pd.DataFrame | None = None
+
+    for n, d in enumerate(dates, 1):
+        try:
+            df = fetch_paginated("master", {"date": d})
+        except RuntimeError as exc:
+            if verbose:
+                print(f"  {d}: {exc}")
+            continue
+        if df.empty:
+            continue
+        df = df.copy()
+        df["_asof"] = d
+
+        if prev is None:
+            frames.append(df)
+            if verbose:
+                print(f"  {d}: 初回 {len(df)}行")
+        else:
+            key = COLUMNS["code"]
+            cols = [c for c in df.columns if c != "_asof"]
+            merged = df[cols].merge(
+                prev[cols], on=key, how="outer", indicator=True,
+                suffixes=("", "_prev"),
+            )
+            changed_codes = merged.loc[
+                (merged["_merge"] != "both")
+                | _any_col_changed(merged, cols, key),
+                key,
+            ]
+            if len(changed_codes):
+                frames.append(df[df[key].isin(changed_codes)])
+                if verbose:
+                    print(f"  {d}: 変更 {len(changed_codes)}件")
+
+        prev = df
+        time.sleep(sleep)
+
+    if not frames:
+        return pd.DataFrame()
+
+    out = pd.concat(frames, ignore_index=True)
+    path = paths["raw_master"] / "master_changelog.parquet"
+    if path.exists():
+        out = pd.concat([pd.read_parquet(path), out], ignore_index=True)
+        out = out.drop_duplicates()
+    out.to_parquet(path, index=False, compression="zstd")
+    log_fetch(paths["meta"], {"dataset": "master", "rows": len(out),
+                              "path": str(path)})
+    return out
+
+
+def _any_col_changed(merged: pd.DataFrame, cols: list[str], key: str):
+    """マージ済みフレームで、いずれかの列が前回と変わっているかを判定する。"""
+    mask = pd.Series(False, index=merged.index)
+    for c in cols:
+        if c == key or f"{c}_prev" not in merged.columns:
+            continue
+        mask |= merged[c].astype(str) != merged[f"{c}_prev"].astype(str)
+    return mask
+
+
+def month_starts(start: str, end: str) -> list[str]:
+    """月初の営業日らしい日付を並べる。マスタはこの粒度で十分。"""
+    d0 = datetime.strptime(start, "%Y-%m-%d").date()
+    d1 = datetime.strptime(end, "%Y-%m-%d").date()
+    out, d = [], date(d0.year, d0.month, 1)
+    while d <= d1:
+        c = d
+        while c.weekday() >= 5:
+            c += timedelta(days=1)
+        if c >= d0:
+            out.append(c.isoformat())
+        d = date(d.year + (d.month == 12), (d.month % 12) + 1, 1)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# パネル構築（仕様書 §4）
+# ---------------------------------------------------------------------------
+
+def build_sector_turnover(
+    root: str | Path,
+    years: list[int] | None = None,
+    sector_col: str = "sector17",
+    as_of: bool = True,
+) -> pd.DataFrame:
+    """業種別日次売買代金パネルを作る（interim/ に保存）。
+
+    as_of=True なら master_changelog から **各時点の業種コード** を
+    as-of 結合する（仕様書 §4-2）。現在のコードで過去を遡ると、
+    業種変更のあった銘柄の売買代金が誤った業種に積まれる。
+
+    as_of=False は「最新の業種コードで全期間を集計する」暫定版。
+    比較のために残してあるが、本番の結論に使わないこと。
+    """
+    paths = storage_paths(root)
+    tv_col = COLUMNS["turnover"]
+    date_col = COLUMNS["date"]
+    code_col = COLUMNS["code"]
+    sec_col = COLUMNS[sector_col]
+
+    master_path = paths["raw_master"] / "master_changelog.parquet"
+    if not master_path.exists():
+        raise FileNotFoundError(
+            "先に fetch_master_snapshots を実行してください（master がありません）。")
+    master = pd.read_parquet(master_path)
+    if sec_col not in master.columns:
+        raise KeyError(
+            f"master に {sec_col} がありません。あるのは {list(master.columns)}。\n"
+            "probe の出力に合わせて COLUMNS['%s'] を直してください。" % sector_col)
+
+    if years is None:
+        years = sorted(int(p.name.split("=")[1])
+                       for p in paths["raw_quotes"].glob("year=*"))
+        if not years:
+            raise FileNotFoundError("株価データがありません。先に bulk を回してください。")
+
+    frames = []
+    for y in years:
+        ydir = paths["raw_quotes"] / f"year={y}"
+        for p in sorted(ydir.glob("*.parquet")):
+            frames.append(pd.read_parquet(p, columns=[date_col, code_col, tv_col]))
+    if not frames:
+        raise FileNotFoundError(f"{years} に読めるファイルがありません。")
+
+    q = pd.concat(frames, ignore_index=True)
+    q["_d"] = pd.to_datetime(q[date_col])
+    q = q.dropna(subset=["_d", tv_col])
+
+    if as_of:
+        # 各時点の業種コードを引き当てる。merge_asof は両側とも
+        # キーで整列していないと黙って間違うので、必ず並べ替える。
+        m = master[[code_col, sec_col, "_asof"]].copy()
+        m["_d"] = pd.to_datetime(m["_asof"])
+        m = m.dropna(subset=["_d"]).sort_values("_d")
+        q = q.sort_values("_d")
+        merged = pd.merge_asof(
+            q, m[[code_col, sec_col, "_d"]],
+            on="_d", by=code_col, direction="backward",
+        )
+        merged = merged.rename(columns={sec_col: "_sector"})
+        n_lost = merged["_sector"].isna().sum()
+        if n_lost:
+            print(f"  ⚠ {n_lost} 行は、その日より前のマスタが無く業種を当てられません"
+                  f"（全体の {n_lost / len(merged) * 100:.2f}%）。"
+                  "マスタの遡り開始を早めると減ります。")
+        q = merged
+    else:
+        latest = master.sort_values("_asof").drop_duplicates(code_col, keep="last")
+        q["_sector"] = q[code_col].map(latest.set_index(code_col)[sec_col])
+
+    q = q.dropna(subset=["_sector", tv_col])
+
+    panel = (
+        q.groupby(["_d", "_sector"])[tv_col].sum()
+        .unstack("_sector")
+        .sort_index()
+    )
+    panel.index.name = "date"
+
+    suffix = "" if as_of else "_latestcode"
+    out = paths["interim"] / f"sector_turnover_{sector_col}{suffix}.parquet"
+    panel.to_parquet(out, compression="zstd")
+    log_fetch(paths["meta"], {"dataset": "sector_turnover", "as_of": as_of,
+                              "shape": list(panel.shape), "path": str(out)})
+    print(f"  -> {out}  {panel.shape[0]}日 × {panel.shape[1]}業種")
+    return panel
+
+
+def export_flow_csv(root: str | Path, out: str | Path,
+                    sector_col: str = "sector17") -> Path:
+    """ブラウザ側（web/index.html）が読む形の CSV を書き出す。
+
+    1列目に日付、2列目以降に業種、値は日次の売買代金（円）。
+    これがデータ取得層と可視化のつなぎ目になる。
+    """
+    paths = storage_paths(root)
+    src = paths["interim"] / f"sector_turnover_{sector_col}.parquet"
+    if not src.exists():
+        raise FileNotFoundError(f"{src} がありません。先に panel を作ってください。")
+
+    panel = pd.read_parquet(src)
+    panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
+    panel.index.name = "date"
+
+    out = Path(out).expanduser()
+    panel.to_csv(out, encoding="utf-8")
+    size = out.stat().st_size / 1024
+    print(f"  -> {out}  ({size:.0f} KB, {panel.shape[0]}日 × {panel.shape[1]}業種)")
+    print("     ブラウザ側の「CSV を選ぶ」に、このファイルを渡してください。")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        description="J-Quants V2 データ取得層（仕様書 §9 のフェーズに対応）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p0 = sub.add_parser("probe", help="フェーズ1: スキーマ突合")
+    p0.add_argument("--date", default=None)
+    p0.add_argument("--write-config", action="store_true",
+                    help="通った組み合わせを jquants_schema.json に保存する")
+
+    p1 = sub.add_parser("month", help="フェーズ2: 1か月だけ試走")
+    p1.add_argument("--root", required=True)
+    p1.add_argument("--year", type=int, required=True)
+    p1.add_argument("--month", type=int, required=True)
+
+    p2 = sub.add_parser("master", help="フェーズ3-1: 上場銘柄一覧（株価より先）")
+    p2.add_argument("--root", required=True)
+    p2.add_argument("--from", dest="start", required=True)
+    p2.add_argument("--to", dest="end", default=None)
+
+    p3 = sub.add_parser("bulk", help="フェーズ3-2: 株価を年ごとに")
+    p3.add_argument("--root", required=True)
+    p3.add_argument("--from", dest="y0", type=int, required=True)
+    p3.add_argument("--to", dest="y1", type=int, required=True)
+
+    p4 = sub.add_parser("extras", help="フェーズ3-3: 空売り比率と信用残高")
+    p4.add_argument("--root", required=True)
+    p4.add_argument("--from", dest="start", required=True)
+    p4.add_argument("--to", dest="end", default=None)
+
+    p5 = sub.add_parser("panel", help="フェーズ4: 業種別パネル")
+    p5.add_argument("--root", required=True)
+    p5.add_argument("--sector", default="sector17")
+    p5.add_argument("--latest-code", action="store_true",
+                    help="as-of 結合せず最新の業種コードで集計する（暫定版）")
+
+    p6 = sub.add_parser("csv", help="ブラウザに渡す CSV を書き出す")
+    p6.add_argument("--root", required=True)
+    p6.add_argument("--out", required=True)
+    p6.add_argument("--sector", default="sector17")
+
+    a = ap.parse_args(argv)
+    load_config()
+
+    if a.cmd == "probe":
+        probe_schema(a.date, write_config=a.write_config)
+        return 0
+
+    if a.cmd == "month":
+        last = (date(a.year + (a.month == 12), (a.month % 12) + 1, 1)
+                - timedelta(days=1))
+        fetch_daily_quotes_range(
+            a.root, f"{a.year}-{a.month:02d}-01", last.isoformat())
+        return 0
+
+    if a.cmd == "master":
+        end = a.end or date.today().isoformat()
+        dates = month_starts(a.start, end)
+        print(f"マスタを {len(dates)} 時点で取ります（{a.start} 〜 {end}）")
+        fetch_master_snapshots(a.root, dates)
+        return 0
+
+    if a.cmd == "bulk":
+        for y in range(a.y0, a.y1 + 1):
+            print(f"=== {y} ===")
+            fetch_daily_quotes_range(a.root, f"{y}-01-01", f"{y}-12-31")
+            if y < date.today().year:
+                try:
+                    compact_year(storage_paths(a.root)["raw_quotes"], y)
+                except FileNotFoundError:
+                    pass
+        return 0
+
+    if a.cmd == "extras":
+        end = a.end or date.today().isoformat()
+        for ds in ("short_ratio", "margin_weekly"):
+            print(f"=== {ds} ===")
+            fetch_simple_range(ds, a.root, a.start, end)
+        return 0
+
+    if a.cmd == "panel":
+        build_sector_turnover(a.root, None, a.sector, as_of=not a.latest_code)
+        return 0
+
+    if a.cmd == "csv":
+        export_flow_csv(a.root, a.out, a.sector)
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

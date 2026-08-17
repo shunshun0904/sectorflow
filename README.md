@@ -1,0 +1,208 @@
+# sectorflow
+
+日本株のセクターローテーションについて、**どの業種からどの業種へ資金が移って
+いるか**を有向ネットワークとして推定・可視化する。
+
+仕様は [`docs/sector_flow_network_handoff_v3.md`](docs/sector_flow_network_handoff_v3.md)
+（引き継ぎ仕様 v3）。以下はその実装の状況で、仕様そのものではない。
+
+予測機能は無い。記述的な構造可視化だけを目的にしている。投資助言ではない。
+
+---
+
+## いま何が動くか
+
+| | 状態 |
+|---|---|
+| 推定エンジン（JS 移植） | ✅ 恒等式45件で検証済み |
+| ブラウザ可視化 | ✅ 画面の配線46件を検証済み |
+| データ取得層（HTTP 層以外） | ✅ 検証済み |
+| データ取得層（HTTP 層） | ❌ **未検証。実 API に一度も当たっていない** |
+| 実データでの推定 | ❌ **未実施。データが1件も無い** |
+| フェーズ4のゲート（2020年3月） | ❌ **未通過** |
+
+**矢印を読める段階ではない。** 仕様書 §9 のフェーズ1〜4を順に通すまで、
+このリポジトリが出す図は「配線が繋がっていること」しか示していない。
+
+---
+
+## 構成
+
+```
+web/                ブラウザ可視化（単体版）
+  index.html          器
+  flow-engine.js      推定エンジン。DOM に触らない。node でも動く ← 正本
+  flow-app.js         画面の組み立て
+  flow.css            装い
+python/
+  jquants_fetch.py    データ取得層（CLI）
+  sector_flow_network.py  推定エンジン（Python 版・受領したまま）
+  selftest.py         乱数を使う検証（未実行。§0 の許可が要る）
+test/
+  engine-check.js     恒等式の代数的検証（乱数不使用）
+  fetch-check.py      取得層のうちネットワークを使わない部分
+  page-smoke.js       ブラウザの通し検査
+docs/
+  sector_flow_network_handoff_v3.md   引き継ぎ仕様
+```
+
+`web/flow-engine.js` は、公開サイト側
+（[playbench](https://github.com/shunshun0904/playbench) の
+`assets/flow-engine.js`）にも同じものを置いている。**正本はこちら。**
+直したらあちらにも写すこと。
+
+---
+
+## 手順（仕様書 §9 のフェーズに対応）
+
+### フェーズ0：環境準備
+
+```bash
+pip install pandas pyarrow requests
+export JQUANTS_API_KEY='...'          # ダッシュボードで発行したもの
+```
+
+キーはコードにもドキュメントにも書かない。`.env` を使うなら
+`python/.env` に置く（`.gitignore` 済み）。
+メールアドレスとパスワードは V2 では使わないし、渡す口も無い。
+
+### フェーズ1：スキーマ突合 ← **いまここ**
+
+```bash
+python python/jquants_fetch.py probe --write-config
+```
+
+候補パスを順に叩いて、通ったものとカラム名を報告する。
+`--write-config` を付けると `python/jquants_schema.json` に書き出し、
+以後の実行がそれを読む（認証情報は書き込まない）。
+
+**ゲート1**：3〜4エンドポイントすべてが取得でき、売買代金カラムが
+特定できること。ここが合っていないまま先へ進むと、10年分の取得を
+やり直すことになる。
+
+`BASE_URL` と `ENDPOINTS` は公式ドキュメントベースの推測であって、
+実レスポンスとの突合が済んでいない（仕様書 §10）。probe が全部
+落ちたら、`ENDPOINT_CANDIDATES` に正しい綴りを足すこと。
+
+### フェーズ2：1か月で試走
+
+```bash
+ROOT="$HOME/Library/CloudStorage/GoogleDrive-<mail>/My Drive/jquants"
+python python/jquants_fetch.py month --root "$ROOT" --year 2026 --month 7
+```
+
+`raw/daily_quotes/year=2026/2026-07.parquet` ができ、`meta/fetch_log.jsonl`
+が追記されることを確認する。**ゲート2**：再実行しても行が増えないこと
+（検証済み）。
+
+### フェーズ3：10年分
+
+```bash
+# マスタが先。業種変更と上場廃止は後から復元できない
+python python/jquants_fetch.py master --root "$ROOT" --from 2016-01-01
+python python/jquants_fetch.py bulk   --root "$ROOT" --from 2016 --to 2026
+python python/jquants_fetch.py extras --root "$ROOT" --from 2016-01-01
+```
+
+`bulk` は年ごとに回し、確定年に `compact_year` を当てる。
+既に取れている日は飛ばすので、落ちても叩き直せる。
+
+10年前までは**ローリング**。放置すると古い側から取れなくなる。
+2020年3月のコロナショックはフェーズ4のゲートで要るので、
+先延ばしにしないこと。
+
+### フェーズ4：パネル構築と外部検証
+
+```bash
+python python/jquants_fetch.py panel --root "$ROOT" --sector sector17
+python python/jquants_fetch.py csv   --root "$ROOT" --out panel.csv
+```
+
+`panel` は master_changelog から**各時点の業種コード**を as-of 結合する
+（仕様書 §4-2。§11-5 の宿題として残っていたもので、今回入れた）。
+`--latest-code` を付けると旧来の暫定版になるが、本番の結論に使わないこと。
+2つの答えが違うことは `test/fetch-check.py` で確かめてある。
+
+そのうえで `panel.csv` をブラウザに読ませ、「総連結度の推移を出す」を押す。
+
+**ゲート4（最重要）**：総連結度が2020年3月に持ち上がること。
+危機時の連結度上昇は Diebold-Yilmaz 系実証でもっとも頑健な現象で、
+実装の外部検証になる。**通らなければ矢印を読まない。**
+原因は変数構築（残差化・ラグ次数・欠損処理）にあることが多い。
+
+### フェーズ5：矢印
+
+窓長を決めてから（§2.5-2 の検出力問題）、「推定する」を押す。
+
+---
+
+## ブラウザ側を開く
+
+```bash
+npm run serve      # → http://localhost:8080
+```
+
+公開版は playbench の
+[`flow.html`](https://shunshun0904.github.io/playbench/flow.html)（「売買資金フロー」）。
+
+どちらも**データを持っていない**。手元の CSV を読み込むまで何も出さない。
+読み込みは `FileReader` でブラウザの中だけで完結し、どこにも送らない。
+J-Quants の利用規約における第三者提供の可否が未確認（仕様書 §10）なので、
+公開ページ側にデータを置かない作りにしてある。
+
+CSV の形は 1列目に日付、2列目以降に業種、値は日次の売買代金（円）。
+`jquants_fetch.py csv` が出すのがちょうどこの形。
+
+---
+
+## 検証
+
+```bash
+npm test              # 恒等式 + 取得層
+npm run test:page     # ブラウザの通し検査（playwright が要る）
+```
+
+### 何を確かめていて、何を確かめていないか
+
+`test/engine-check.js` が見ているのは**固定行列に対する恒等式だけ**で、
+乱数を引かない。仕様書 §0 は架空データの合成による検証を禁じているが、
+「固定行列に対する恒等式の代数的検証（乱数不使用）」は例外として
+認められている ── v3 の §2.5 の訂正がその方法で見つかったため。
+
+押さえてある主なもの：
+
+- 動学ゼロなら θ_ij = σ_ij²/(σ_ii·σ_jj)
+- **§2.5 の反例**：3変数ホワイトノイズ（σ_ii=1, σ12=σ13=0.5, σ23=0）で
+  行和が (1.5, 1.25, 1.25)、行正規化後の net = 1/30 ≒ 3.3pp。
+  **リードラグが皆無なのに向きが出る。** 仕様書の数字と一致。
+- **§2.5 の v3 訂正**：交差ラグがゼロなら θ_scalar は H = 1, 2, 5, 10, 30 の
+  どれでも対称（非対称 < 1e-15）。仕様書の「4e-17 以下」と同じ結論。
+- 交差ラグがあっても H=1 では非正規化 θ が厳密に対称（v1 の主張が
+  誤りだった理由そのもの）
+- **§6.4-2**：帰無仮説の Φ は単変量 AR(p) から作る。VAR の Φ̂ の対角とは
+  一致しない（差 1.35e-1）ことを実際に示してある。
+
+`test/fetch-check.py` は as-of 結合を押さえている。2020-06-01 に業種が
+変わった銘柄について、5月の売買代金が旧業種に、7月が新業種に入ること。
+ここは間違っていても例外を出さず、黙って別の業種に積む。
+
+**通っていないもの**：HTTP 層、実データでの推定、フェーズ4のゲート。
+`selftest.py` は乱数を引くので未実行（§0 により実行には明示的な許可が要る）。
+
+---
+
+## Python 版と JS 版の差
+
+受領した `python/sector_flow_network.py` は v1 相当で、
+仕様書 §6.1 が書いている修正版の機能（`normalize="scalar"`、
+`bootstrap_net(null=...)`、`girf_tol`）を**持っていない**。
+JS 版は仕様書 v3 の記述のほうに合わせて実装してある。差は3点：
+
+1. `gfevd` の `normalize` が真偽値ではなく `'row' | 'scalar' | 'none'`。
+   方向判定は `'scalar'`、connectedness table は `'row'`（§2.5 対策1）
+2. ブートストラップの帰無仮説を業種ごとの単変量 AR(p) から作る（§6.4-2）
+3. net の単位。行正規化のときだけ「%」で、スカラー正規化では割合ではない
+   （§6.4-3）。`unitOf()` が返す
+
+Python 版を JS 版に揃えるかどうかは未着手。
+どちらか一方を正本に決める必要がある。

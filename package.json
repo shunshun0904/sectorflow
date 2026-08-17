@@ -1,0 +1,16 @@
+{
+  "name": "sectorflow",
+  "version": "0.1.0",
+  "description": "セクター間資金フローの有向ネットワーク推定と、その可視化",
+  "private": true,
+  "scripts": {
+    "test": "node test/engine-check.js && python3 test/fetch-check.py",
+    "test:engine": "node test/engine-check.js",
+    "test:fetch": "python3 test/fetch-check.py",
+    "test:page": "node test/page-smoke.js",
+    "serve": "python3 -m http.server 8080 --directory web"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.1"
+  }
+}

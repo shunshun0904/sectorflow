@@ -1,0 +1,237 @@
+"""
+jquants_fetch.py のうち、ネットワークを使わない部分の検査
+
+    python test/fetch-check.py
+
+引き継ぎ仕様は「jquants_fetch.py は実 API に対して一度も実行されていない」と
+書いている（§6.3）。HTTP 層はここでは触れないが、その手前と後ろ
+── 日付の並べ方、月次ファイルの冪等性、業種コードの as-of 結合、
+CSV の書き出し ── は API 無しで確かめられる。
+
+なかでも as-of 結合（§4-2、§11-5 の宿題）は、間違っていても例外を出さず、
+黙って別の業種に売買代金を積む。だから最優先で押さえる。
+
+── 入力について ──
+ここで作る parquet は手で書いた数行の表で、乱数を引いていないし、
+市場データを模したものでもない。確かめているのは「2020-06-01 に業種が
+変わった銘柄の、5月の売買代金は旧業種に入るか」という、答えが一意に
+決まる結合の正しさである。仕様書 §0 が禁じている「架空データの合成に
+よる手法の検証」ではない。
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+import jquants_fetch as J   # noqa: E402
+
+BAD = 0
+
+
+def ok(label, cond, detail=""):
+    global BAD
+    print(("  ✅ " if cond else "  ❌ ") + label + ("   " + str(detail) if detail else ""))
+    if not cond:
+        BAD += 1
+
+
+def head(s):
+    print("\n" + s + "\n" + "─" * len(s))
+
+
+# ═══════════════════════════════════════════════════════════════════════
+head("1. 日付の並べ方")
+
+days = J.business_days("2026-01-01", "2026-01-12")
+ok("土日を外す", all(pd.Timestamp(d).weekday() < 5 for d in days))
+ok("両端を含む", days[0] == "2026-01-01" and days[-1] == "2026-01-12", f"{len(days)} 日")
+ok("2026-01-03（土）が入っていない", "2026-01-03" not in days)
+
+ms = J.month_starts("2026-01-01", "2026-04-30")
+ok("月に1つ", len(ms) == 4, ms)
+ok("月初が土日なら翌営業日へ送る",
+   all(pd.Timestamp(d).weekday() < 5 for d in ms), ms)
+ok("2026-02 は 02-02（月）", ms[1] == "2026-02-02", ms[1])
+
+# ═══════════════════════════════════════════════════════════════════════
+head("2. 月次ファイルの冪等性（ゲート2）")
+
+root = Path(tempfile.mkdtemp(prefix="jq-check-"))
+try:
+    paths = J.storage_paths(root)
+    ok("ディレクトリ構成ができる",
+       all(paths[k].is_dir() for k in
+           ("raw_quotes", "raw_master", "raw_short", "raw_margin",
+            "interim", "processed", "meta")))
+
+    df = pd.DataFrame({
+        J.COLUMNS["date"]: ["2026-07-01", "2026-07-02", "2026-07-03"],
+        J.COLUMNS["code"]: ["1000", "1000", "1000"],
+        J.COLUMNS["turnover"]: [100.0, 200.0, 300.0],
+    })
+    p = J.write_month(df, paths["raw_quotes"], 2026, 7)
+    ok("月次ファイルが指定の場所にできる",
+       p.as_posix().endswith("year=2026/2026-07.parquet"), p.name)
+    ok("3行", len(pd.read_parquet(p)) == 3)
+
+    # 同じものをもう一度。増えてはいけない
+    J.write_month(df, paths["raw_quotes"], 2026, 7)
+    ok("同じ内容を書き直しても増えない", len(pd.read_parquet(p)) == 3,
+       f"{len(pd.read_parquet(p))} 行")
+
+    # 同じ日付・同じ銘柄で値だけ違う → 後勝ちで上書き、行数は増えない
+    df2 = df.copy()
+    df2[J.COLUMNS["turnover"]] = [111.0, 222.0, 333.0]
+    J.write_month(df2, paths["raw_quotes"], 2026, 7)
+    got = pd.read_parquet(p).sort_values(J.COLUMNS["date"])
+    ok("重複は後勝ちで潰れる", len(got) == 3, f"{len(got)} 行")
+    ok("値が更新されている", got[J.COLUMNS["turnover"]].tolist() == [111.0, 222.0, 333.0])
+
+    # 8月ぶんを足して年次コンパクション
+    df3 = pd.DataFrame({
+        J.COLUMNS["date"]: ["2026-08-03"],
+        J.COLUMNS["code"]: ["1000"],
+        J.COLUMNS["turnover"]: [400.0],
+    })
+    J.write_month(df3, paths["raw_quotes"], 2026, 8)
+    y = J.compact_year(paths["raw_quotes"], 2026)
+    ok("年次1ファイルにまとまる", len(pd.read_parquet(y)) == 4, f"{len(pd.read_parquet(y))} 行")
+
+    # 取得ログ
+    J.log_fetch(paths["meta"], {"dataset": "test", "rows": 4})
+    ok("取得ログが追記される", (paths["meta"] / "fetch_log.jsonl").exists())
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+
+# ═══════════════════════════════════════════════════════════════════════
+head("3. 業種コードの as-of 結合（§4-2 / §11-5 の宿題）")
+
+root = Path(tempfile.mkdtemp(prefix="jq-asof-"))
+try:
+    paths = J.storage_paths(root)
+    D, C, V = J.COLUMNS["date"], J.COLUMNS["code"], J.COLUMNS["turnover"]
+    S17 = J.COLUMNS["sector17"]
+
+    # 銘柄 1000 は 2020-06-01 に業種 1 → 業種 2 へ移った。
+    # 銘柄 2000 はずっと業種 2。
+    master = pd.DataFrame({
+        C:     ["1000", "2000", "1000"],
+        S17:   ["1",    "2",    "2"],
+        "_asof": ["2020-01-01", "2020-01-01", "2020-06-01"],
+    })
+    master.to_parquet(paths["raw_master"] / "master_changelog.parquet",
+                      index=False, compression="zstd")
+
+    quotes = pd.DataFrame({
+        D: ["2020-05-15", "2020-05-15", "2020-07-15", "2020-07-15"],
+        C: ["1000", "2000", "1000", "2000"],
+        V: [10.0, 5.0, 20.0, 7.0],
+    })
+    (paths["raw_quotes"] / "year=2020").mkdir(parents=True, exist_ok=True)
+    quotes.to_parquet(paths["raw_quotes"] / "year=2020" / "2020.parquet",
+                      index=False, compression="zstd")
+
+    panel = J.build_sector_turnover(root, [2020], "sector17", as_of=True)
+    may = panel.loc["2020-05-15"]
+    jul = panel.loc["2020-07-15"]
+
+    ok("5月: 1000 は旧業種(1) に入る", float(may.get("1", 0)) == 10.0, dict(may))
+    ok("5月: 2000 は業種2 に入る", float(may.get("2", 0)) == 5.0)
+    ok("7月: 1000 は新業種(2) へ移り、2000 と合算される",
+       float(jul.get("2", 0)) == 27.0, dict(jul))
+    ok("7月: 業種1 は空になる",
+       pd.isna(jul.get("1")) or float(jul.get("1", 0)) == 0.0)
+
+    # 最新コードで全期間を集計する暫定版は、5月ぶんを間違える。
+    # ここが §4-2 が警告している誤差そのもの。
+    naive = J.build_sector_turnover(root, [2020], "sector17", as_of=False)
+    may_n = naive.loc["2020-05-15"]
+    ok("暫定版（最新コード）は5月を新業種に積んでしまう",
+       float(may_n.get("2", 0)) == 15.0 and pd.isna(may_n.get("1")),
+       dict(may_n))
+    ok("2つのやり方で答えが違う（as-of が効いている証拠）",
+       not panel.equals(naive))
+
+    # ═══════════════════════════════════════════════════════════════
+    head("4. ブラウザに渡す CSV")
+
+    out = root / "panel.csv"
+    J.export_flow_csv(root, out, "sector17")
+    ok("ファイルができる", out.exists())
+
+    text = out.read_text(encoding="utf-8")
+    lines = [l for l in text.splitlines() if l.strip()]
+    ok("ヘッダの1列目が date", lines[0].split(",")[0] == "date", lines[0])
+    ok("データ行が2行", len(lines) == 3, f"{len(lines)} 行")
+    ok("日付が YYYY-MM-DD", lines[1].split(",")[0] == "2020-05-15", lines[1])
+
+    # ブラウザ側のパーサに、実際に食わせてみる
+    import json
+    import subprocess
+    # node -e では process.argv[1] が最初の追加引数になる（argv[2] ではない）
+    js = r"""
+      const F = require(process.argv[1]);
+      const fs = require('fs');
+      const t = F.parseCsv(fs.readFileSync(process.argv[2], 'utf8'));
+      console.log(JSON.stringify({
+        names: t.names, dates: t.dates, skipped: t.skipped,
+        v: Array.from(t.values[0])
+      }));
+    """
+    engine = Path(__file__).resolve().parent.parent / "web" / "flow-engine.js"
+    r = subprocess.run(["node", "-e", js, str(engine), str(out)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        ok("ブラウザ側のパーサが読める", False, r.stderr.strip()[:200])
+    else:
+        got = json.loads(r.stdout)
+        ok("ブラウザ側のパーサが読める", True)
+        ok("業種名が一致", got["names"] == list(panel.columns), got["names"])
+        ok("日付が一致", got["dates"] == ["2020-05-15", "2020-07-15"], got["dates"])
+        ok("捨てた行なし", got["skipped"] == 0)
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+
+# ═══════════════════════════════════════════════════════════════════════
+head("5. 認証まわり")
+
+import os
+saved = os.environ.pop("JQUANTS_API_KEY", None)
+try:
+    env = Path(J.__file__).with_name(".env")
+    had_env = env.exists()
+    if not had_env:
+        try:
+            J.get_api_key()
+            ok("キーが無ければ例外を投げる", False, "投げなかった")
+        except RuntimeError as e:
+            ok("キーが無ければ例外を投げる", True)
+            ok("直し方を書いてある", "JQUANTS_API_KEY" in str(e) and ".env" in str(e))
+    else:
+        print("  （.env があるので、この節は飛ばします）")
+
+    os.environ["JQUANTS_API_KEY"] = "  dummy-not-a-real-key  "
+    ok("環境変数から読んで前後の空白を落とす", J.get_api_key() == "dummy-not-a-real-key")
+finally:
+    os.environ.pop("JQUANTS_API_KEY", None)
+    if saved is not None:
+        os.environ["JQUANTS_API_KEY"] = saved
+
+src = Path(J.__file__).read_text(encoding="utf-8")
+ok("ソースにキーらしき文字列が埋まっていない",
+   "xse3d" not in src and "Algorithm" not in src)
+
+# ═══════════════════════════════════════════════════════════════════════
+print("\n" + "═" * 62)
+if BAD:
+    print(f"❌ {BAD} 件が通らなかった")
+    sys.exit(1)
+print("✅ ネットワークを使わない部分はすべて通った")
+print("   HTTP 層（BASE_URL・パス・カラム名・ページネーション）は未検証のまま。")
+print("   実キーで `python jquants_fetch.py probe` を通すまで、ゲート1は開かない。")
