@@ -30,7 +30,7 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write   # 実測スキーマを残すため
 
 jobs:
   probe:
@@ -81,33 +81,27 @@ jobs:
       # そこから読むので、手でコピーして回す手間が要らなくなる。
       # このファイルはエンドポイントのパスとカラム名だけで、
       # 市場データも認証情報も含まない。
-      # secrets を step の if: で直接見るのは環境によって当てにならないので、
-      # 一度 run の中で判定して output に落とす。
-      - name: Drive の設定があるか見る
-        id: drive
-        env:
-          RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
+      # 実測スキーマをリポジトリに残す。取得のワークフローがこれを読む。
+      # このファイルはエンドポイントのパスとカラム名だけで、市場データも
+      # 認証情報も含まないので、public のままでも置いてよい。
+      - name: 実測スキーマを残す
         run: |
-          if [ -n "${RCLONE_CONF_BASE64}" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "RCLONE_CONF_BASE64 が無いので、結果は artifact だけに出します"
+          set -euo pipefail
+          mkdir -p data/jquants/meta
+          cp python/jquants_schema.json data/jquants/meta/jquants_schema.json
+          git add -f data/jquants/meta/jquants_schema.json
+          if git diff --cached --quiet; then
+            echo "スキーマに変化なし"
+            exit 0
           fi
-
-      - name: 実測スキーマを Drive に置く
-        if: steps.drive.outputs.ready == 'true'
-        env:
-          RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
-          DRIVE_REMOTE: ${{ vars.DRIVE_REMOTE || 'gdrive:jquants' }}
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
-          mkdir -p ~/.config/rclone
-          printf '%s' "${RCLONE_CONF_BASE64}" | base64 -d > ~/.config/rclone/rclone.conf
-          chmod 600 ~/.config/rclone/rclone.conf
-          rclone copy python/jquants_schema.json "${DRIVE_REMOTE}/meta" -q
-          rm -f ~/.config/rclone/rclone.conf
-          echo "${DRIVE_REMOTE}/meta/jquants_schema.json に置きました" >> "$GITHUB_STEP_SUMMARY"
+          git -c user.name=github-actions \
+              -c user.email=github-actions@github.com \
+              commit -q -m "probe: 実測スキーマを更新"
+          for i in 1 2 3; do
+            git pull --rebase -q && git push -q && break
+            sleep $((i * 5))
+          done
+          echo "data/jquants/meta/jquants_schema.json を更新しました" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 突合結果を持ち帰る
         if: always()

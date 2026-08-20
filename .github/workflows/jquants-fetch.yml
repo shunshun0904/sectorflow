@@ -1,31 +1,19 @@
 # ==========================================================================
-# J-Quants データ取得 → Google Drive（仕様書 §9 フェーズ2〜4、§7 の構成）
+# J-Quants データ取得（仕様書 §9 フェーズ2〜4）
 #
-# ── なぜ Drive なのか、なぜサービスアカウントではないのか ──
-# このリポジトリ（sectorflow）は public で、Actions の artifact もリリースも
-# 誰でもダウンロードできる。取得物をそこに置くと、それ自体が第三者提供に
-# なる（J-Quants 利用規約での可否は仕様書 §10 で未確認）。よって取得物は
-# GitHub に残さず、その場で Drive に上げて捨てる。
+# 取得物はこのリポジトリの data/jquants/ に置く。
 #
-# サービスアカウントは使えない。個人 Drive ではサービスアカウント自身が
-# 容量を持たないため、共有フォルダに書こうとしても storageQuotaExceeded で
-# 落ちる。ご本人のアカウントの OAuth リフレッシュトークンが要る。
+# ── これは private リポジトリであることが前提 ──
+# public のままだと、置いた瞬間に誰でもダウンロードできる状態になる。
+# J-Quants 利用規約での第三者提供の可否は未確認（仕様書 §10）。
+# だから最初のステップで可視性を見て、private でなければ止める。
+# 「わからない」ときも止める ── 通してしまう側に倒さない。
 #
-# ── 先に用意しておくもの ──
-#   1. 手元で rclone を入れ、`rclone config` で Drive のリモートを1つ作る
-#      （名前は gdrive、種類は drive、ご自身の Google アカウントで認可）
-#   2. できた設定を base64 にする
-#        macOS : base64 -i ~/.config/rclone/rclone.conf | pbcopy
-#        Linux : base64 -w0 ~/.config/rclone/rclone.conf
-#   3. Settings → Secrets and variables → Actions
-#        Secrets:
-#          JQUANTS_API_KEY      ダッシュボードで発行したキー
-#          RCLONE_CONF_BASE64   上の base64 文字列
-#        Variables:
-#          DRIVE_REMOTE         gdrive:jquants   （省略時もこの値）
+# ── 用意しておくもの ──
+#   Settings → Secrets and variables → Actions → Secrets
+#     JQUANTS_API_KEY（または JQUANTS_API）  ダッシュボードで発行したキー
 #
-# base64 にするのは、複数行のシークレットが実行ログで伏せ字にならない
-# ことがあるため。1行なら確実に伏せられる。
+# それだけ。push は GITHUB_TOKEN でできるので、PAT も OAuth も要らない。
 #
 # 起動は手動と定時だけ。pull_request では起動しない ──
 # fork からの PR にシークレットを渡さないため。
@@ -40,7 +28,7 @@ on:
         required: true
         default: daily
         type: choice
-        options: [daily, master, backfill, panel, extras]
+        options: [daily, master, backfill, extras, panel]
       from_year:
         description: 'backfill の開始年'
         required: false
@@ -57,16 +45,15 @@ on:
     - cron: '0 12 * * 1-5'
 
 permissions:
-  contents: read
+  contents: write        # data/ を push するため
 
 concurrency:
-  # Drive への書き込みがぶつからないように1本ずつ
+  # push がぶつからないように1本ずつ
   group: jquants-fetch
   cancel-in-progress: false
 
 env:
-  ROOT: _data/jquants
-  DRIVE_REMOTE: ${{ vars.DRIVE_REMOTE || 'gdrive:jquants' }}
+  ROOT: data/jquants
   MODE: ${{ inputs.mode || 'daily' }}
 
 jobs:
@@ -74,89 +61,51 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - name: 設定が揃っているか確かめる
+      - name: public なら何もせず止める
         env:
+          VIS: ${{ github.event.repository.visibility }}
           JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
           JQUANTS_API: ${{ secrets.JQUANTS_API }}
-          RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
         run: |
           fail=0
-          [ -z "${JQUANTS_API_KEY}" ] && [ -z "${JQUANTS_API}" ] && {
+          # 'private' と読めたときだけ通す。空や不明も止める側に倒す。
+          if [ "${VIS}" != "private" ]; then
+            echo "::error::このリポジトリの可視性が '${VIS:-不明}' です。"
+            echo "::error::取得物はここに置くので、private でないと"
+            echo "::error::J-Quants のデータが誰でも取れる状態になります（仕様書 §10）。"
+            echo "::error::Settings → General → Danger Zone → Change visibility"
+            fail=1
+          fi
+          if [ -z "${JQUANTS_API_KEY}" ] && [ -z "${JQUANTS_API}" ]; then
             echo "::error::API キーのシークレットがありません。"
             echo "::error::名前は JQUANTS_API_KEY か JQUANTS_API のどちらでも構いません。"
-            fail=1; }
-          [ -z "${RCLONE_CONF_BASE64}" ] && {
-            echo "::error::シークレット RCLONE_CONF_BASE64 がありません。"
-            echo "::error::手元で rclone config を通し、その設定を base64 にして入れてください。"
-            echo "::error::このリポジトリは ${{ github.event.repository.visibility }} なので、"
-            echo "::error::取得物を GitHub 側に残す選択肢はありません（仕様書 §10）。"
-            fail=1; }
+            fail=1
+          fi
           exit $fail
 
       - uses: actions/checkout@v4
+        with:
+          # 生データが増えると重くなるので、履歴は1コミットぶんだけ
+          fetch-depth: 1
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: 依存を入れる
-        run: |
-          pip install --quiet pandas pyarrow requests
-          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+        run: pip install --quiet pandas pyarrow requests
 
-      - name: Drive につなぐ
-        env:
-          RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
+      - name: いま何を持っているか
         run: |
-          mkdir -p ~/.config/rclone
-          printf '%s' "${RCLONE_CONF_BASE64}" | base64 -d > ~/.config/rclone/rclone.conf
-          chmod 600 ~/.config/rclone/rclone.conf
-          # つながることだけ確かめる。中身は出さない
-          if ! rclone lsd "${DRIVE_REMOTE}" >/dev/null 2>&1; then
-            echo "::warning::${DRIVE_REMOTE} がまだ無いので作ります"
-            rclone mkdir "${DRIVE_REMOTE}"
-          fi
-          echo "Drive につながりました"
-
-      - name: Drive から必要なぶんだけ降ろす
-        run: |
-          set -euo pipefail
           mkdir -p "${ROOT}"
-          RC=(--transfers 8 --checkers 16 --retries 3 --low-level-retries 10 -q)
-
-          # マスタと取得ログは、どのモードでも要る（どちらも小さい）
-          rclone copy "${DRIVE_REMOTE}/raw/master" "${ROOT}/raw/master" "${RC[@]}" || true
-          rclone copy "${DRIVE_REMOTE}/meta"       "${ROOT}/meta"       "${RC[@]}" || true
-
-          case "${MODE}" in
-            daily|panel)
-              # 差分更新なので、当月ぶんと既存パネルだけで足りる。
-              # 全期間を降ろすと毎日 350MB の往復になる。
-              Y=$(date -u +%Y)
-              rclone copy "${DRIVE_REMOTE}/raw/daily_quotes/year=${Y}" \
-                          "${ROOT}/raw/daily_quotes/year=${Y}" "${RC[@]}" || true
-              rclone copy "${DRIVE_REMOTE}/interim" "${ROOT}/interim" "${RC[@]}" || true
-              ;;
-            backfill)
-              # 再開できるように、既に取れているぶんを全部降ろす。
-              # skip_existing がこれを見て、取り直しを飛ばす。
-              echo "既存の生データを降ろします（初回は空）"
-              rclone copy "${DRIVE_REMOTE}/raw/daily_quotes" \
-                          "${ROOT}/raw/daily_quotes" "${RC[@]}" --stats-one-line || true
-              rclone copy "${DRIVE_REMOTE}/interim" "${ROOT}/interim" "${RC[@]}" || true
-              ;;
-          esac
-
-          # probe の実測スキーマ。無ければ既定値（＝未検証）で動くことになる
           if [ -f "${ROOT}/meta/jquants_schema.json" ]; then
             cp "${ROOT}/meta/jquants_schema.json" python/jquants_schema.json
             echo "実測スキーマを使います"
           else
-            echo "::warning::実測スキーマがありません。先に「J-Quants スキーマ突合」を"
-            echo "::warning::通してください（ゲート1）。いまは既定値で動きます。"
+            echo "実測スキーマのファイルはありませんが、"
+            echo "jquants_fetch.py の既定値は 2026-08-20 の probe で実測した値です。"
           fi
-
-          du -sh "${ROOT}" 2>/dev/null || true
+          du -sh "${ROOT}" 2>/dev/null || echo "（まだ空）"
 
       - name: 取得する
         env:
@@ -166,7 +115,20 @@ jobs:
           Y1: ${{ inputs.to_year }}
         run: |
           set -euo pipefail
-          RC=(--transfers 8 --checkers 16 --retries 3 --drive-chunk-size 64M -q)
+
+          push_now () {
+            git add -A "${ROOT}"
+            git diff --cached --quiet && return 0
+            git -c user.name=github-actions \
+                -c user.email=github-actions@github.com \
+                commit -q -m "J-Quants ${MODE}: $1"
+            # 途中で他の push が入っていても続けられるように
+            for i in 1 2 3; do
+              git pull --rebase -q && git push -q && return 0
+              sleep $((i * 5))
+            done
+            echo "::error::push できませんでした"; return 1
+          }
 
           case "${MODE}" in
             daily)
@@ -183,14 +145,12 @@ jobs:
               python python/jquants_fetch.py extras --root "${ROOT}" --from 2016-01-01
               ;;
             backfill)
-              # 1年ずつ回し、終わるたびに Drive へ上げる。
+              # 1年ずつ回して、終わるたびに push する。
               # 6時間で切れても、次回は取れているぶんを飛ばして続きから。
               for y in $(seq "${Y0}" "${Y1}"); do
                 echo "::group::${y}"
                 python python/jquants_fetch.py bulk --root "${ROOT}" --from "${y}" --to "${y}"
-                rclone copy "${ROOT}/raw/daily_quotes/year=${y}" \
-                            "${DRIVE_REMOTE}/raw/daily_quotes/year=${y}" "${RC[@]}"
-                rclone copy "${ROOT}/meta" "${DRIVE_REMOTE}/meta" "${RC[@]}"
+                push_now "daily_quotes ${y}"
                 echo "::endgroup::"
               done
               ;;
@@ -213,32 +173,47 @@ jobs:
           python python/jquants_fetch.py csv   --root "${ROOT}" \
             --out "${ROOT}/processed/panel_sector17.csv"
 
-      - name: Drive に上げる
+      - name: 置いたものを push する
         run: |
           set -euo pipefail
-          RC=(--transfers 8 --checkers 16 --retries 3 --drive-chunk-size 64M --stats-one-line)
-          for d in raw interim processed meta; do
-            [ -d "${ROOT}/${d}" ] && rclone copy "${ROOT}/${d}" "${DRIVE_REMOTE}/${d}" "${RC[@]}"
-          done
-
-          {
-            echo "### Drive に上げました"
-            echo ""
-            echo "- モード: \`${MODE}\`"
-            echo "- 置き場所: \`${DRIVE_REMOTE}\`"
-            echo "- ブラウザに渡す CSV: \`${DRIVE_REMOTE}/processed/panel_sector17.csv\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [ -f "${ROOT}/processed/panel_sector17.csv" ]; then
-            rows=$(( $(wc -l < "${ROOT}/processed/panel_sector17.csv") - 1 ))
-            cols=$(( $(head -1 "${ROOT}/processed/panel_sector17.csv" | tr ',' '\n' | wc -l) - 1 ))
-            echo "- パネル: ${rows} 日 × ${cols} 業種" >> "$GITHUB_STEP_SUMMARY"
+          git add -A "${ROOT}"
+          if git diff --cached --quiet; then
+            echo "変更なし"
+          else
+            git -c user.name=github-actions \
+                -c user.email=github-actions@github.com \
+                commit -q -m "J-Quants ${MODE} $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            for i in 1 2 3; do
+              git pull --rebase -q && git push -q && break
+              sleep $((i * 5))
+            done
           fi
 
-      # 取得物は artifact に出さない。public リポジトリでは誰でも
-      # ダウンロードできてしまう（仕様書 §10）。CSV は Drive から取ること。
-      - name: 後片付け
-        if: always()
-        run: |
-          rm -f ~/.config/rclone/rclone.conf
-          rm -rf "${ROOT}"
+          {
+            echo "### 取得しました"
+            echo ""
+            echo "- モード: \`${MODE}\`"
+            echo "- 置き場所: \`${ROOT}/\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          CSV="${ROOT}/processed/panel_sector17.csv"
+          if [ -f "${CSV}" ]; then
+            rows=$(( $(wc -l < "${CSV}") - 1 ))
+            cols=$(( $(head -1 "${CSV}" | tr ',' '\n' | wc -l) - 1 ))
+            {
+              echo "- パネル: **${rows} 日 × ${cols} 業種**"
+              echo "- ブラウザに渡す CSV: [\`${CSV}\`](../blob/${GITHUB_REF_NAME}/${CSV})"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          du -sh "${ROOT}" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      # private リポジトリなので artifact も自分にしか見えない。
+      # 毎回 GitHub の画面から辿らなくて済むように出しておく。
+      - name: パネル CSV を artifact にも出す
+        if: ${{ always() && github.event.repository.visibility == 'private' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-sector17
+          path: data/jquants/processed/panel_sector17.csv
+          if-no-files-found: warn
+          retention-days: 30

@@ -29,6 +29,11 @@
 ## 構成
 
 ```
+data/jquants/       取得したデータ（このリポジトリが private である前提）
+  raw/                取得したまま。追記のみ
+  interim/            業種別売買代金パネル
+  processed/          panel_sector17.csv ← ブラウザに渡すのはこれ
+  meta/               取得ログと probe の実測スキーマ
 web/                ブラウザ可視化（単体版）
   index.html          器
   flow-engine.js      推定エンジン。DOM に触らない。node でも動く ← 正本
@@ -114,6 +119,7 @@ GitHub Actions で回せる（手元に何も入れずに済む）:
 **Settings → Secrets and variables → Actions → New repository secret** に
 キーを入れてから（名前は `JQUANTS_API_KEY` か `JQUANTS_API`）、
 Actions タブの「J-Quants スキーマ突合」を **Run workflow**。
+結果は `data/jquants/meta/jquants_schema.json` に残り、取得側がそれを読む。
 
 このワークフローは市場データを出力しない。probe は既定でカラムの中身を
 伏せるので、public リポジトリの実行ログに実データが残らない
@@ -152,18 +158,24 @@ python python/jquants_fetch.py month --root "$ROOT" --year 2026 --month 7
 ### フェーズ3：10年分
 
 Actions で回すなら「J-Quants データ取得」を Run workflow。
-**mode = master を先に、そのあと mode = backfill（2016〜2026）。**
+**mode = master を先に、そのあと mode = backfill（2016〜2026）→ extras。**
 
-取得物は GitHub に残さず、その場で **Google Drive** に上げて捨てる。
-このリポジトリは public で、artifact もリリースも誰でもダウンロードできる
-ため（仕様書 §10）。必要な設定はワークフロー冒頭のコメントにある。
+取得物は `data/jquants/` に置き、そのままこのリポジトリに push する。
+必要なシークレットは API キー1つだけ ── push は `GITHUB_TOKEN` でできるので、
+PAT も OAuth も要らない。
 
-`backfill` は1年ずつ回して、終わるたびに Drive へ上げる。6時間で切れても、
-次回は取れているぶんを飛ばして続きから走る。
+`backfill` は1年ずつ回して、終わるたびに push する。Actions の6時間制限で
+切れても、次回は取れているぶんを飛ばして続きから走る。
 
-**サービスアカウントは使えない。** 個人 Drive ではサービスアカウント自身が
-容量を持たず、共有フォルダに書こうとしても `storageQuotaExceeded` で落ちる。
-ご本人のアカウントの OAuth リフレッシュトークン（rclone）が要る。
+### ⚠ このリポジトリは private でなければならない
+
+`data/` に J-Quants のデータが入る。public に戻すと、それがそのまま
+誰でもダウンロードできる状態になる（利用規約での可否は仕様書 §10 で未確認）。
+
+取得ワークフローは**可視性が `private` と読めたときだけ動く**。
+空や不明のときも止める ── 通してしまう側には倒さない。
+ただしこれは新しく取りに行くのを止めるだけで、**既に置いてあるデータは
+可視性を変えた時点で公開される**。public に戻すなら先に消すこと。
 
 手元で回すなら:
 
