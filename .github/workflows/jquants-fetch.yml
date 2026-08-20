@@ -1,0 +1,195 @@
+# ==========================================================================
+# J-Quants データ取得（仕様書 §9 フェーズ2〜4）
+#
+# ── 置き場所について ──
+# このリポジトリ（sectorflow）は public である。public リポジトリでは
+# Actions の artifact もリリースも誰でもダウンロードできるので、
+# 取得したデータをそこに置くと、それ自体が第三者提供になる。
+# J-Quants 利用規約での可否は未確認（仕様書 §10）。
+#
+# したがって取得物は **別の private リポジトリ** に押し込む。
+# 先に用意しておくもの:
+#
+#   1. private なリポジトリを1つ作る（例: shunshun0904/sectorflow-data）
+#   2. Settings → Secrets and variables → Actions
+#        Variables → New variable
+#          Name:  DATA_REPO        Value: shunshun0904/sectorflow-data
+#        Secrets → New repository secret
+#          Name:  JQUANTS_API_KEY  Value: ダッシュボードで発行したキー
+#          Name:  DATA_REPO_TOKEN  Value: その private リポジトリへ push できる
+#                                          Personal Access Token（contents: write）
+#
+# 起動は手動と定時だけ。pull_request では絶対に起動しない ──
+# fork からの PR にシークレットを渡さないため。
+# ==========================================================================
+name: J-Quants データ取得
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'やること'
+        required: true
+        default: daily
+        type: choice
+        options: [daily, master, backfill, panel]
+      from_year:
+        description: 'backfill の開始年'
+        required: false
+        default: '2016'
+        type: string
+      to_year:
+        description: 'backfill の終了年'
+        required: false
+        default: '2026'
+        type: string
+  schedule:
+    # 21:00 JST = 12:00 UTC。平日だけ。
+    # 取引カレンダーは見ていないので、祝日は空が返って何も起きない。
+    - cron: '0 12 * * 1-5'
+
+permissions:
+  contents: read
+
+concurrency:
+  # データ用リポジトリへの push がぶつからないように、1本ずつ流す
+  group: jquants-fetch
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: 置き場所が用意されているか確かめる
+        env:
+          DATA_REPO: ${{ vars.DATA_REPO }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+        run: |
+          fail=0
+          if [ -z "${JQUANTS_API_KEY}" ]; then
+            echo "::error::シークレット JQUANTS_API_KEY がありません。"; fail=1
+          fi
+          if [ -z "${DATA_REPO}" ] || [ -z "${DATA_REPO_TOKEN}" ]; then
+            echo "::error::取得物の置き場所が決まっていません。"
+            echo "::error::変数 DATA_REPO（private リポジトリ）と"
+            echo "::error::シークレット DATA_REPO_TOKEN を設定してください。"
+            echo "::error::このリポジトリは ${{ github.event.repository.visibility }} なので、"
+            echo "::error::ここにデータを置くと誰でも取得できてしまいます（仕様書 §10）。"
+            fail=1
+          fi
+          exit $fail
+
+      - name: コードを取る
+        uses: actions/checkout@v4
+
+      - name: データ用リポジトリを取る
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: _data
+          # 履歴は要らない。毎日 push するので、深く持つと肥大する
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 依存を入れる
+        run: pip install --quiet pandas pyarrow requests
+
+      - name: スキーマの実測値を持ってくる
+        run: |
+          # probe --write-config の結果をデータ側に置いてあれば、それを使う。
+          # 無ければ jquants_fetch.py の既定値（＝未検証）で動くことになる。
+          if [ -f _data/jquants_schema.json ]; then
+            cp _data/jquants_schema.json python/jquants_schema.json
+            echo "実測スキーマを使います"
+          else
+            echo "::warning::_data/jquants_schema.json がありません。"
+            echo "::warning::先に「J-Quants スキーマ突合」を回し、結果を"
+            echo "::warning::データ用リポジトリの直下に置いてください（ゲート1）。"
+          fi
+
+      - name: 取得する
+        env:
+          JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+          MODE: ${{ inputs.mode || 'daily' }}
+          Y0: ${{ inputs.from_year }}
+          Y1: ${{ inputs.to_year }}
+        run: |
+          set -euo pipefail
+          ROOT=_data/jquants
+
+          case "${MODE}" in
+            daily)
+              # 前営業日ぶん。祝日なら空が返るだけ
+              D=$(date -u -d 'today' +%Y-%m-%d)
+              echo "=== 日次取得 ${D} ==="
+              python python/jquants_fetch.py month \
+                --root "${ROOT}" \
+                --year  "$(date -u +%Y)" \
+                --month "$(date -u +%-m)"
+              ;;
+            master)
+              echo "=== 上場銘柄一覧（株価より先に取る） ==="
+              python python/jquants_fetch.py master --root "${ROOT}" --from 2016-01-01
+              ;;
+            backfill)
+              echo "=== ${Y0}〜${Y1} ==="
+              # 1年ずつ回して、年ごとに push する。
+              # 途中で時間切れになっても、既に取れている日は次回飛ばされる。
+              for y in $(seq "${Y0}" "${Y1}"); do
+                echo "--- ${y} ---"
+                python python/jquants_fetch.py bulk --root "${ROOT}" --from "${y}" --to "${y}"
+                git -C _data add -A
+                git -C _data -c user.name=github-actions \
+                             -c user.email=github-actions@github.com \
+                             commit -q -m "daily_quotes ${y}" || true
+                git -C _data push -q || true
+              done
+              ;;
+            panel)
+              echo "=== 業種別パネルだけ作り直す ==="
+              ;;
+          esac
+
+      - name: 業種別パネルと CSV を作る
+        if: ${{ inputs.mode != 'master' }}
+        env:
+          JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+        run: |
+          set -euo pipefail
+          ROOT=_data/jquants
+          # 各時点の業種コードで as-of 結合する（仕様書 §4-2）
+          python python/jquants_fetch.py panel --root "${ROOT}" --sector sector17
+          python python/jquants_fetch.py csv   --root "${ROOT}" \
+            --out "${ROOT}/processed/panel_sector17.csv"
+
+      - name: データ用リポジトリに押し込む
+        run: |
+          cd _data
+          git add -A
+          if git diff --cached --quiet; then
+            echo "変更なし"
+            exit 0
+          fi
+          git -c user.name=github-actions \
+              -c user.email=github-actions@github.com \
+              commit -q -m "J-Quants ${{ inputs.mode || 'daily' }} $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push
+          echo "### 押し込みました" >> $GITHUB_STEP_SUMMARY
+          echo "\`${{ vars.DATA_REPO }}\` の \`jquants/processed/panel_sector17.csv\` が最新です。" >> $GITHUB_STEP_SUMMARY
+
+      # public リポジトリからは、取得物を artifact に出さない。
+      # 出すと誰でもダウンロードできる（仕様書 §10）。
+      - name: 取得物を持ち帰る（private のときだけ）
+        if: github.event.repository.visibility != 'public'
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-csv
+          path: _data/jquants/processed/panel_sector17.csv
+          if-no-files-found: warn
+          retention-days: 7

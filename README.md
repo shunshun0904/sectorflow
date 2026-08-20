@@ -68,8 +68,21 @@ export JQUANTS_API_KEY='...'          # ダッシュボードで発行したも�
 
 ### フェーズ1：スキーマ突合 ← **いまここ**
 
+GitHub Actions で回せる（手元に何も入れずに済む）:
+
+**Settings → Secrets and variables → Actions → New repository secret** に
+`JQUANTS_API_KEY` を入れてから、Actions タブの
+「J-Quants スキーマ突合」を **Run workflow**。
+
+このワークフローは市場データを出力しない。probe は既定でカラムの中身を
+伏せるので、public リポジトリの実行ログに実データが残らない
+（仕様書 §10 の第三者提供の可否は未確認のため）。
+
+手元で回すなら:
+
 ```bash
 python python/jquants_fetch.py probe --write-config
+python python/jquants_fetch.py probe --show-samples   # 中身も見る（手元だけ）
 ```
 
 候補パスを順に叩いて、通ったものとカラム名を報告する。
@@ -96,6 +109,13 @@ python python/jquants_fetch.py month --root "$ROOT" --year 2026 --month 7
 （検証済み）。
 
 ### フェーズ3：10年分
+
+Actions で回すなら「J-Quants データ取得」を Run workflow（mode = master →
+backfill）。**取得物は別の private リポジトリに押し込む** ── このリポジトリは
+public で、Actions の artifact もリリースも誰でもダウンロードできるため。
+必要な設定はワークフロー冒頭のコメントに書いてある。
+
+手元で回すなら:
 
 ```bash
 # マスタが先。業種変更と上場廃止は後から復元できない

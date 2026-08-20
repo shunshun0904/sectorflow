@@ -252,7 +252,8 @@ def fetch_paginated(dataset: str, params: dict) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def probe_schema(sample_date: str | None = None,
-                 write_config: bool = False) -> dict:
+                 write_config: bool = False,
+                 show_samples: bool = False) -> dict:
     """候補パスを順に叩いて、通ったものとカラム名を報告する。
 
     **他のどの関数よりも先にこれを実行すること。**
@@ -260,6 +261,11 @@ def probe_schema(sample_date: str | None = None,
 
     --write-config を付けると、通った組み合わせを jquants_schema.json に
     書き出す。以後の実行はそれを読む。認証情報は書き込まない。
+
+    show_samples は既定で False。カラムの中身を1件だけ表示する機能だが、
+    それは実データそのものなので、CI のログに出すと公開リポジトリでは
+    そのまま配布になる（仕様書 §10 の第三者提供の可否は未確認）。
+    手元で目視するときだけ --show-samples を付けること。
     """
     if sample_date is None:
         # 直近の平日。祝日なら空が返るので、数日ぶん試す
@@ -306,8 +312,13 @@ def probe_schema(sample_date: str | None = None,
                 print(f"     行数: {len(df)}")
                 print("     カラム:")
                 for c in df.columns:
-                    ex = df[c].iloc[0] if len(df) else None
-                    print(f"       {c:<24} {str(df[c].dtype):<10} 例: {ex!r}")
+                    if show_samples:
+                        ex = df[c].iloc[0] if len(df) else None
+                        print(f"       {c:<24} {str(df[c].dtype):<10} 例: {ex!r}")
+                    else:
+                        print(f"       {c:<24} {str(df[c].dtype)}")
+                if not show_samples:
+                    print("     （中身は出していません。見るなら --show-samples）")
 
                 found[dataset] = {
                     "path": path,
@@ -841,6 +852,8 @@ def main(argv=None) -> int:
     p0.add_argument("--date", default=None)
     p0.add_argument("--write-config", action="store_true",
                     help="通った組み合わせを jquants_schema.json に保存する")
+    p0.add_argument("--show-samples", action="store_true",
+                    help="カラムの中身を1件だけ表示する。実データなので CI では使わない")
 
     p1 = sub.add_parser("month", help="フェーズ2: 1か月だけ試走")
     p1.add_argument("--root", required=True)
@@ -877,7 +890,8 @@ def main(argv=None) -> int:
     load_config()
 
     if a.cmd == "probe":
-        probe_schema(a.date, write_config=a.write_config)
+        probe_schema(a.date, write_config=a.write_config,
+                     show_samples=a.show_samples)
         return 0
 
     if a.cmd == "month":

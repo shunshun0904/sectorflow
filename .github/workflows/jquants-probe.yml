@@ -1,0 +1,85 @@
+# ==========================================================================
+# J-Quants スキーマ突合（仕様書 §9 フェーズ1 / ゲート1）
+#
+# 候補パスを順に叩いて、通ったエンドポイントとカラム名を報告する。
+# 市場データそのものは出力しない ── probe は既定で中身を伏せる。
+# だからこのワークフローは public リポジトリで回しても、
+# §10 の「第三者提供」にあたるものを出さない。
+#
+# 使う前に、リポジトリのシークレットを1つ入れておくこと:
+#   Settings → Secrets and variables → Actions → New repository secret
+#   Name:  JQUANTS_API_KEY
+#   Value: ダッシュボードで発行したキー
+#
+# 起動は手動だけにしてある。pull_request では絶対に起動しない ──
+# fork からの PR にシークレットを渡さないため。
+# ==========================================================================
+name: J-Quants スキーマ突合
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'サンプル日 (YYYY-MM-DD)。空なら直近の平日'
+        required: false
+        type: string
+      show_samples:
+        description: 'カラムの中身を1件だけログに出す（実データなので public では推奨しない）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 依存を入れる
+        run: pip install --quiet pandas pyarrow requests
+
+      - name: 中身を出す指定を public で止める
+        if: >-
+          inputs.show_samples &&
+          github.event.repository.visibility == 'public'
+        run: |
+          echo "::error::このリポジトリは public です。show_samples を有効にすると"
+          echo "::error::実データ1行ぶんが誰でも読める実行ログに残ります。"
+          echo "::error::J-Quants の第三者提供の可否は未確認（仕様書 §10）なので止めます。"
+          exit 1
+
+      - name: スキーマを突合する
+        env:
+          JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+          SAMPLE_DATE: ${{ inputs.date }}
+          SHOW_SAMPLES: ${{ inputs.show_samples }}
+        run: |
+          if [ -z "${JQUANTS_API_KEY}" ]; then
+            echo "::error::シークレット JQUANTS_API_KEY が設定されていません。"
+            echo "::error::Settings → Secrets and variables → Actions → New repository secret"
+            echo "::error::Name を JQUANTS_API_KEY にして、発行したキーを入れてください。"
+            exit 1
+          fi
+
+          args="--write-config"
+          [ -n "${SAMPLE_DATE}" ] && args="${args} --date ${SAMPLE_DATE}"
+          [ "${SHOW_SAMPLES}" = "true" ] && args="${args} --show-samples"
+
+          python python/jquants_fetch.py probe ${args}
+
+      - name: 突合結果を持ち帰る
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jquants-schema
+          path: python/jquants_schema.json
+          if-no-files-found: warn
+          retention-days: 30
