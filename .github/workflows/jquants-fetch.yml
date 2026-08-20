@@ -88,6 +88,17 @@ jobs:
           # 生データが増えると重くなるので、履歴は1コミットぶんだけ
           fetch-depth: 1
 
+      - name: git の名乗りを決めておく
+        run: |
+          # コマンドごとに -c で渡していたら、2018年の commit で
+          # 「empty ident name」で落ちた。2016・2017 は同じ書き方で通って
+          # いたので条件が揃ったときだけ効かなくなるらしい。
+          # リポジトリの設定として1回書いておけば、あとのどの git も
+          # （pull --rebase が内部で作るコミットも含めて）これを使う。
+          git config user.name  github-actions
+          git config user.email github-actions@github.com
+          git config --get user.name
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -118,16 +129,28 @@ jobs:
 
           push_now () {
             git add -A "${ROOT}"
-            git diff --cached --quiet && return 0
-            git -c user.name=github-actions \
-                -c user.email=github-actions@github.com \
-                commit -q -m "J-Quants ${MODE}: $1"
-            # 途中で他の push が入っていても続けられるように
+            if git diff --cached --quiet; then
+              echo "  （${1}: 変更なし）"
+              return 0
+            fi
+            if ! git commit -q -m "J-Quants ${MODE}: $1"; then
+              echo "::error::commit に失敗しました（${1}）"
+              git status --short | head -20
+              return 1
+            fi
+            # 途中で他の push が入っていても続けられるように。
+            # --autostash を付けるのは、作業ツリーが汚れていても
+            # rebase が「commit か stash しろ」で止まらないようにするため。
+            # ここで止まると、取り終えた1年ぶんがまるごと捨てられる。
             for i in 1 2 3; do
-              git pull --rebase -q && git push -q && return 0
-              sleep $((i * 5))
+              if git pull --rebase --autostash -q && git push -q; then
+                return 0
+              fi
+              echo "  push 再試行 ${i}/3"
+              git status --short | head -10
+              sleep $((i * 10))
             done
-            echo "::error::push できませんでした"; return 1
+            echo "::error::push できませんでした（${1}）"; return 1
           }
 
           case "${MODE}" in
@@ -180,13 +203,14 @@ jobs:
           if git diff --cached --quiet; then
             echo "変更なし"
           else
-            git -c user.name=github-actions \
-                -c user.email=github-actions@github.com \
-                commit -q -m "J-Quants ${MODE} $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git commit -q -m "J-Quants ${MODE} $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            ok=0
             for i in 1 2 3; do
-              git pull --rebase -q && git push -q && break
-              sleep $((i * 5))
+              if git pull --rebase --autostash -q && git push -q; then ok=1; break; fi
+              echo "  push 再試行 ${i}/3"
+              sleep $((i * 10))
             done
+            [ "$ok" = "1" ] || { echo "::error::最後の push に失敗"; exit 1; }
           fi
 
           {
