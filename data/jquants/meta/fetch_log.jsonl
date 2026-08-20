@@ -40,3 +40,15 @@
 {"ts": "2026-08-20T08:13:20", "dataset": "daily_quotes", "year": 2019, "month": 10, "rows": 84250, "path": "data/jquants/raw/daily_quotes/year=2019/2019-10.parquet"}
 {"ts": "2026-08-20T08:14:31", "dataset": "daily_quotes", "year": 2019, "month": 11, "rows": 80342, "path": "data/jquants/raw/daily_quotes/year=2019/2019-11.parquet"}
 {"ts": "2026-08-20T08:15:46", "dataset": "daily_quotes", "year": 2019, "month": 12, "rows": 84442, "path": "data/jquants/raw/daily_quotes/year=2019/2019-12.parquet"}
+{"ts": "2026-08-20T08:17:03", "dataset": "daily_quotes", "year": 2020, "month": 1, "rows": 76338, "path": "data/jquants/raw/daily_quotes/year=2020/2020-01.parquet"}
+{"ts": "2026-08-20T08:18:09", "dataset": "daily_quotes", "year": 2020, "month": 2, "rows": 72328, "path": "data/jquants/raw/daily_quotes/year=2020/2020-02.parquet"}
+{"ts": "2026-08-20T08:19:26", "dataset": "daily_quotes", "year": 2020, "month": 3, "rows": 84550, "path": "data/jquants/raw/daily_quotes/year=2020/2020-03.parquet"}
+{"ts": "2026-08-20T08:20:42", "dataset": "daily_quotes", "year": 2020, "month": 4, "rows": 84645, "path": "data/jquants/raw/daily_quotes/year=2020/2020-04.parquet"}
+{"ts": "2026-08-20T08:21:48", "dataset": "daily_quotes", "year": 2020, "month": 5, "rows": 72559, "path": "data/jquants/raw/daily_quotes/year=2020/2020-05.parquet"}
+{"ts": "2026-08-20T08:23:05", "dataset": "daily_quotes", "year": 2020, "month": 6, "rows": 88621, "path": "data/jquants/raw/daily_quotes/year=2020/2020-06.parquet"}
+{"ts": "2026-08-20T08:24:19", "dataset": "daily_quotes", "year": 2020, "month": 7, "rows": 84688, "path": "data/jquants/raw/daily_quotes/year=2020/2020-07.parquet"}
+{"ts": "2026-08-20T08:25:32", "dataset": "daily_quotes", "year": 2020, "month": 8, "rows": 80684, "path": "data/jquants/raw/daily_quotes/year=2020/2020-08.parquet"}
+{"ts": "2026-08-20T08:26:44", "dataset": "daily_quotes", "year": 2020, "month": 9, "rows": 80755, "path": "data/jquants/raw/daily_quotes/year=2020/2020-09.parquet"}
+{"ts": "2026-08-20T08:28:00", "dataset": "daily_quotes", "year": 2020, "month": 10, "rows": 89159, "path": "data/jquants/raw/daily_quotes/year=2020/2020-10.parquet"}
+{"ts": "2026-08-20T08:29:09", "dataset": "daily_quotes", "year": 2020, "month": 11, "rows": 77132, "path": "data/jquants/raw/daily_quotes/year=2020/2020-11.parquet"}
+{"ts": "2026-08-20T08:30:29", "dataset": "daily_quotes", "year": 2020, "month": 12, "rows": 89611, "path": "data/jquants/raw/daily_quotes/year=2020/2020-12.parquet"}
