@@ -8,6 +8,7 @@ J-Quants API (V2) データ取得層
 認証情報の扱い
 --------------
 API キーはコードにもドキュメントにも書かない。環境変数から読む。
+名前は JQUANTS_API_KEY / JQUANTS_API のどちらでもよい（先に見つかった方）。
 
     export JQUANTS_API_KEY="..."          # macOS / Linux
     setx JQUANTS_API_KEY "..."            # Windows
@@ -129,21 +130,33 @@ CONFIG_NAME = "jquants_schema.json"
 # 認証と HTTP
 # ---------------------------------------------------------------------------
 
+# キーを探す環境変数の名前。先に見つかったものを使う。
+# JQUANTS_API_KEY が本来の名前だが、JQUANTS_API で登録されている環境が
+# あるので両方見る。どちらでも動くようにしておけば、名前を直すか
+# そのままにするかを後から選べる。
+API_KEY_ENV_NAMES = ("JQUANTS_API_KEY", "JQUANTS_API")
+
+
 def get_api_key() -> str:
     """環境変数または .env から API キーを読む。コードに直接書かないこと。"""
-    key = os.environ.get("JQUANTS_API_KEY")
-    if key:
-        return key.strip()
+    for name in API_KEY_ENV_NAMES:
+        key = os.environ.get(name)
+        if key and key.strip():
+            return key.strip()
 
     env_path = Path(__file__).with_name(".env")
     if env_path.exists():
         for line in env_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            if line.startswith("JQUANTS_API_KEY="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
+            for name in API_KEY_ENV_NAMES:
+                if line.startswith(name + "="):
+                    v = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if v:
+                        return v
 
     raise RuntimeError(
-        "JQUANTS_API_KEY が見つかりません。\n"
+        "API キーが見つかりません。次のどれかに入れてください: "
+        + " / ".join(API_KEY_ENV_NAMES) + "\n"
         "  export JQUANTS_API_KEY='...'   (macOS / Linux)\n"
         "  setx JQUANTS_API_KEY \"...\"     (Windows、開き直しが要る)\n"
         "か、このファイルと同じ場所に .env を置いてください（.gitignore 必須）。"

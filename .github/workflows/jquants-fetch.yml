@@ -77,11 +77,14 @@ jobs:
       - name: 設定が揃っているか確かめる
         env:
           JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+          JQUANTS_API: ${{ secrets.JQUANTS_API }}
           RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
         run: |
           fail=0
-          [ -z "${JQUANTS_API_KEY}" ] && {
-            echo "::error::シークレット JQUANTS_API_KEY がありません。"; fail=1; }
+          [ -z "${JQUANTS_API_KEY}" ] && [ -z "${JQUANTS_API}" ] && {
+            echo "::error::API キーのシークレットがありません。"
+            echo "::error::名前は JQUANTS_API_KEY か JQUANTS_API のどちらでも構いません。"
+            fail=1; }
           [ -z "${RCLONE_CONF_BASE64}" ] && {
             echo "::error::シークレット RCLONE_CONF_BASE64 がありません。"
             echo "::error::手元で rclone config を通し、その設定を base64 にして入れてください。"
@@ -158,6 +161,7 @@ jobs:
       - name: 取得する
         env:
           JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+          JQUANTS_API: ${{ secrets.JQUANTS_API }}
           Y0: ${{ inputs.from_year }}
           Y1: ${{ inputs.to_year }}
         run: |

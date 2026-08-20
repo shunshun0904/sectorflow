@@ -58,14 +58,16 @@ jobs:
 
       - name: スキーマを突合する
         env:
+          # どちらの名前で登録されていても拾う。スクリプト側も両方見る。
           JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
+          JQUANTS_API: ${{ secrets.JQUANTS_API }}
           SAMPLE_DATE: ${{ inputs.date }}
           SHOW_SAMPLES: ${{ inputs.show_samples }}
         run: |
-          if [ -z "${JQUANTS_API_KEY}" ]; then
-            echo "::error::シークレット JQUANTS_API_KEY が設定されていません。"
+          if [ -z "${JQUANTS_API_KEY}" ] && [ -z "${JQUANTS_API}" ]; then
+            echo "::error::API キーのシークレットがありません。"
             echo "::error::Settings → Secrets and variables → Actions → New repository secret"
-            echo "::error::Name を JQUANTS_API_KEY にして、発行したキーを入れてください。"
+            echo "::error::Name は JQUANTS_API_KEY か JQUANTS_API のどちらでも構いません。"
             exit 1
           fi
 

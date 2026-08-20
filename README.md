@@ -64,6 +64,8 @@ export JQUANTS_API_KEY='...'          # ダッシュボードで発行したも�
 
 キーはコードにもドキュメントにも書かない。`.env` を使うなら
 `python/.env` に置く（`.gitignore` 済み）。
+環境変数の名前は `JQUANTS_API_KEY` と `JQUANTS_API` のどちらでもよい
+（両方あれば前者が勝つ）。GitHub のシークレットも同じく両対応。
 メールアドレスとパスワードは V2 では使わないし、渡す口も無い。
 
 ### フェーズ1：スキーマ突合 ← **いまここ**
@@ -71,8 +73,8 @@ export JQUANTS_API_KEY='...'          # ダッシュボードで発行したも�
 GitHub Actions で回せる（手元に何も入れずに済む）:
 
 **Settings → Secrets and variables → Actions → New repository secret** に
-`JQUANTS_API_KEY` を入れてから、Actions タブの
-「J-Quants スキーマ突合」を **Run workflow**。
+キーを入れてから（名前は `JQUANTS_API_KEY` か `JQUANTS_API`）、
+Actions タブの「J-Quants スキーマ突合」を **Run workflow**。
 
 このワークフローは市場データを出力しない。probe は既定でカラムの中身を
 伏せるので、public リポジトリの実行ログに実データが残らない

@@ -242,14 +242,33 @@ try:
             ok("キーが無ければ例外を投げる", False, "投げなかった")
         except RuntimeError as e:
             ok("キーが無ければ例外を投げる", True)
-            ok("直し方を書いてある", "JQUANTS_API_KEY" in str(e) and ".env" in str(e))
+            ok("直し方を書いてある",
+               "JQUANTS_API_KEY" in str(e) and "JQUANTS_API" in str(e)
+               and ".env" in str(e))
     else:
         print("  （.env があるので、この節は飛ばします）")
 
     os.environ["JQUANTS_API_KEY"] = "  dummy-not-a-real-key  "
     ok("環境変数から読んで前後の空白を落とす", J.get_api_key() == "dummy-not-a-real-key")
-finally:
+
+    # 名前が JQUANTS_API でも拾えること。GitHub のシークレットが
+    # そちらの名前で登録されていたので、両方を見るようにしてある。
     os.environ.pop("JQUANTS_API_KEY", None)
+    os.environ["JQUANTS_API"] = "short-name-key"
+    ok("JQUANTS_API という名前でも拾う", J.get_api_key() == "short-name-key")
+
+    # 両方あるときは JQUANTS_API_KEY が勝つ（本来の名前を優先）
+    os.environ["JQUANTS_API_KEY"] = "primary-key"
+    ok("両方あれば JQUANTS_API_KEY が勝つ", J.get_api_key() == "primary-key")
+
+    # 空文字は「無い」と同じ扱い。Actions は未設定のシークレットを
+    # 空文字で渡してくるので、ここを falsy に倒しておかないと
+    # 空のキーで API を叩きにいってしまう。
+    os.environ["JQUANTS_API_KEY"] = ""
+    ok("空文字なら次の候補へ落ちる", J.get_api_key() == "short-name-key")
+finally:
+    for n in ("JQUANTS_API_KEY", "JQUANTS_API"):
+        os.environ.pop(n, None)
     if saved is not None:
         os.environ["JQUANTS_API_KEY"] = saved
 
