@@ -76,3 +76,15 @@
 {"ts": "2026-08-20T08:58:32", "dataset": "daily_quotes", "year": 2022, "month": 10, "rows": 84270, "path": "data/jquants/raw/daily_quotes/year=2022/2022-10.parquet"}
 {"ts": "2026-08-20T08:59:48", "dataset": "daily_quotes", "year": 2022, "month": 11, "rows": 84436, "path": "data/jquants/raw/daily_quotes/year=2022/2022-11.parquet"}
 {"ts": "2026-08-20T09:01:14", "dataset": "daily_quotes", "year": 2022, "month": 12, "rows": 93164, "path": "data/jquants/raw/daily_quotes/year=2022/2022-12.parquet"}
+{"ts": "2026-08-20T09:02:36", "dataset": "daily_quotes", "year": 2023, "month": 1, "rows": 80683, "path": "data/jquants/raw/daily_quotes/year=2023/2023-01.parquet"}
+{"ts": "2026-08-20T09:03:51", "dataset": "daily_quotes", "year": 2023, "month": 2, "rows": 80695, "path": "data/jquants/raw/daily_quotes/year=2023/2023-02.parquet"}
+{"ts": "2026-08-20T09:05:19", "dataset": "daily_quotes", "year": 2023, "month": 3, "rows": 93350, "path": "data/jquants/raw/daily_quotes/year=2023/2023-03.parquet"}
+{"ts": "2026-08-20T09:06:35", "dataset": "daily_quotes", "year": 2023, "month": 4, "rows": 85236, "path": "data/jquants/raw/daily_quotes/year=2023/2023-04.parquet"}
+{"ts": "2026-08-20T09:07:52", "dataset": "daily_quotes", "year": 2023, "month": 5, "rows": 85374, "path": "data/jquants/raw/daily_quotes/year=2023/2023-05.parquet"}
+{"ts": "2026-08-20T09:09:14", "dataset": "daily_quotes", "year": 2023, "month": 6, "rows": 93876, "path": "data/jquants/raw/daily_quotes/year=2023/2023-06.parquet"}
+{"ts": "2026-08-20T09:10:30", "dataset": "daily_quotes", "year": 2023, "month": 7, "rows": 85598, "path": "data/jquants/raw/daily_quotes/year=2023/2023-07.parquet"}
+{"ts": "2026-08-20T09:11:53", "dataset": "daily_quotes", "year": 2023, "month": 8, "rows": 94153, "path": "data/jquants/raw/daily_quotes/year=2023/2023-08.parquet"}
+{"ts": "2026-08-20T09:13:09", "dataset": "daily_quotes", "year": 2023, "month": 9, "rows": 85755, "path": "data/jquants/raw/daily_quotes/year=2023/2023-09.parquet"}
+{"ts": "2026-08-20T09:14:29", "dataset": "daily_quotes", "year": 2023, "month": 10, "rows": 90427, "path": "data/jquants/raw/daily_quotes/year=2023/2023-10.parquet"}
+{"ts": "2026-08-20T09:15:46", "dataset": "daily_quotes", "year": 2023, "month": 11, "rows": 86271, "path": "data/jquants/raw/daily_quotes/year=2023/2023-11.parquet"}
+{"ts": "2026-08-20T09:17:06", "dataset": "daily_quotes", "year": 2023, "month": 12, "rows": 90921, "path": "data/jquants/raw/daily_quotes/year=2023/2023-12.parquet"}
