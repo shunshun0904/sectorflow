@@ -120,18 +120,20 @@ try:
 
     # 銘柄 1000 は 2020-06-01 に業種 1 → 業種 2 へ移った。
     # 銘柄 2000 はずっと業種 2。
+    # 3000 は業種 99「その他」。ETF などが入るところで、業種ではない。
     master = pd.DataFrame({
-        C:     ["1000", "2000", "1000"],
-        S17:   ["1",    "2",    "2"],
-        "_asof": ["2020-01-01", "2020-01-01", "2020-06-01"],
+        C:     ["1000", "2000", "1000", "3000"],
+        S17:   ["1",    "2",    "2",    "99"],
+        "_asof": ["2020-01-01", "2020-01-01", "2020-06-01", "2020-01-01"],
     })
     master.to_parquet(paths["raw_master"] / "master_changelog.parquet",
                       index=False, compression="zstd")
 
     quotes = pd.DataFrame({
-        D: ["2020-05-15", "2020-05-15", "2020-07-15", "2020-07-15"],
-        C: ["1000", "2000", "1000", "2000"],
-        V: [10.0, 5.0, 20.0, 7.0],
+        D: ["2020-05-15", "2020-05-15", "2020-07-15", "2020-07-15",
+            "2020-05-15", "2020-07-15"],
+        C: ["1000", "2000", "1000", "2000", "3000", "3000"],
+        V: [10.0, 5.0, 20.0, 7.0, 900.0, 900.0],   # 3000 は売買代金が大きい
     })
     (paths["raw_quotes"] / "year=2020").mkdir(parents=True, exist_ok=True)
     quotes.to_parquet(paths["raw_quotes"] / "year=2020" / "2020.parquet",
@@ -157,6 +159,16 @@ try:
        dict(may_n))
     ok("2つのやり方で答えが違う（as-of が効いている証拠）",
        not panel.equals(naive))
+
+    # 「その他」(99) は業種ではないので既定で落ちる。
+    # 残すと ETF の大きな売買代金がネットワークの重心を持っていく。
+    ok("既定で業種 99 が落ちる", "99" not in panel.columns, list(panel.columns))
+    kept = J.build_sector_turnover(root, [2020], "sector17",
+                                   as_of=True, keep_other=True)
+    ok("--keep-other なら残る", "99" in kept.columns, list(kept.columns))
+    ok("落とした側の方が業種数が少ない", len(panel.columns) < len(kept.columns))
+    # 元に戻す
+    J.build_sector_turnover(root, [2020], "sector17", as_of=True)
 
     # ═══════════════════════════════════════════════════════════════
     head("3b. パネルの差分更新（日次運用）")
@@ -293,6 +305,10 @@ ok("信用残高は margin-interest",
    J.ENDPOINTS["margin_weekly"] == "/v2/markets/margin-interest")
 ok("本体キーは data",
    all(v == "data" for v in J.RESULT_KEY.values()), J.RESULT_KEY)
+# master の Date 列は問い合わせ日そのもので、毎回変わる。差分判定に入れると
+# 全行が「変わった」ことになり、差分のつもりが全スナップショット保存になる。
+ok("マスタの差分判定から Date を外している", "Date" in J.MASTER_DIFF_IGNORE)
+ok("業種 99 を業種として扱わない", "99" in J.NON_SECTOR_CODES)
 
 # ═══════════════════════════════════════════════════════════════════════
 head("5. 認証まわり")

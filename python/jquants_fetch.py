@@ -811,11 +811,22 @@ def fetch_master_snapshots(
     return out
 
 
+# 差分判定から外す列。中身が変わっていなくても毎回値が変わるもの。
+#
+# master のレスポンスには Date 列があり、これは問い合わせた日付そのもの。
+# 比較に入れると全行が毎回「変わった」と判定され、差分のつもりが
+# 全スナップショットの保存になる（実際にそうなっていた。120時点で
+# 497,031行）。いつの状態かは _asof が持っているので、Date は要らない。
+MASTER_DIFF_IGNORE = ("Date",)
+
+
 def _any_col_changed(merged: pd.DataFrame, cols: list[str], key: str):
     """マージ済みフレームで、いずれかの列が前回と変わっているかを判定する。"""
     mask = pd.Series(False, index=merged.index)
     for c in cols:
-        if c == key or f"{c}_prev" not in merged.columns:
+        if c == key or c in MASTER_DIFF_IGNORE:
+            continue
+        if f"{c}_prev" not in merged.columns:
             continue
         mask |= merged[c].astype(str) != merged[f"{c}_prev"].astype(str)
     return mask
@@ -840,12 +851,22 @@ def month_starts(start: str, end: str) -> list[str]:
 # パネル構築（仕様書 §4）
 # ---------------------------------------------------------------------------
 
+# 業種として扱わないコード。
+#
+# S17 = 99 は「その他」で、実測では 4,445 銘柄中 541 が該当する（12%）。
+# ETF・REIT などが入っていて、業種ではない。仕様書 §5 は N=17 なので、
+# 混ぜると18本目のノードができてしまう。しかも ETF の売買代金は大きいので、
+# 残すとネットワークの重心がそちらに寄る。既定で落とす。
+NON_SECTOR_CODES = ("99", "0099", "-", "")
+
+
 def build_sector_turnover(
     root: str | Path,
     years: list[int] | None = None,
     sector_col: str = "sector17",
     as_of: bool = True,
     append: bool = False,
+    keep_other: bool = False,
 ) -> pd.DataFrame:
     """業種別日次売買代金パネルを作る（interim/ に保存）。
 
@@ -855,6 +876,9 @@ def build_sector_turnover(
 
     as_of=False は「最新の業種コードで全期間を集計する」暫定版。
     比較のために残してあるが、本番の結論に使わないこと。
+
+    keep_other=True にすると「その他」(99) も1業種として残す。
+    既定は落とす。NON_SECTOR_CODES を参照。
 
     append=True なら、既にあるパネルの最終日より後の日だけを足す。
     日次運用でこれを使う。全期間を組み直すには10年ぶんの生データを
@@ -945,6 +969,14 @@ def build_sector_turnover(
         q["_sector"] = q[code_col].map(latest.set_index(code_col)[sec_col])
 
     q = q.dropna(subset=["_sector", tv_col])
+
+    if not keep_other:
+        drop = q["_sector"].astype(str).str.strip().isin(NON_SECTOR_CODES)
+        if drop.any():
+            share = q.loc[drop, tv_col].sum() / q[tv_col].sum() * 100
+            print(f"  「その他」({', '.join(NON_SECTOR_CODES[:1])}) を落とします: "
+                  f"{drop.sum()} 行、売買代金の {share:.1f}%")
+            q = q[~drop]
 
     panel = (
         q.groupby(["_d", "_sector"])[tv_col].sum()
@@ -1037,6 +1069,8 @@ def main(argv=None) -> int:
                     help="as-of 結合せず最新の業種コードで集計する（暫定版）")
     p5.add_argument("--append", action="store_true",
                     help="既存パネルの最終日より後だけ足す（日次運用用）")
+    p5.add_argument("--keep-other", action="store_true",
+                    help="業種 99「その他」も1業種として残す（既定は落とす）")
 
     p6 = sub.add_parser("csv", help="ブラウザに渡す CSV を書き出す")
     p6.add_argument("--root", required=True)
@@ -1085,7 +1119,8 @@ def main(argv=None) -> int:
 
     if a.cmd == "panel":
         build_sector_turnover(a.root, None, a.sector,
-                              as_of=not a.latest_code, append=a.append)
+                              as_of=not a.latest_code, append=a.append,
+                              keep_other=a.keep_other)
         return 0
 
     if a.cmd == "csv":
