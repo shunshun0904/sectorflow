@@ -78,21 +78,34 @@ export JQUANTS_API_KEY='...'          # ダッシュボードで発行したも�
 | 株価四本値 | `/v2/equities/bars/daily` — 4,443 行/日 |
 | 上場銘柄一覧 | `/v2/equities/master` — 4,443 行 |
 | 業種別空売り比率 | `/v2/markets/short-ratio` — 34 行（**S33** 単位） |
-| 信用取引残高 | `/v2/markets/margin-interest` |
+| 信用取引残高 | `/v2/markets/margin-interest` — 4,257 行（**金曜日付**・銘柄単位） |
 | データ本体キー | `data`（4つとも） |
 | 売買代金 | `Va` |
 | 業種コード | **`S17`** / **`S33`** |
 
+列の実測:
+
+```
+daily_quotes  Date Code O H L C UL LL Vo Va AdjFactor
+              AdjO AdjH AdjL AdjC AdjVo MktCap ExRT
+master        Date Code CoName CoNameEn S17 S17Nm S33 S33Nm
+              ScaleCat Mkt MktNm Mrgn MrgnNm ProdCat
+short_ratio   Date S33 SellExShortVa ShrtWithResVa ShrtNoResVa
+margin_weekly Date Code ShrtVol LongVol ShrtNegVol LongNegVol
+              ShrtStdVol LongStdVol IssType
+```
+
+空売り比率は **33業種単位**、信用残高は **銘柄単位・週次**（平日の日付では
+0 行が返る）。どちらもフェーズ6の裏取り用で、本筋のパネルには使わない。
+
 推測が外れていたのは2つ。業種コードは `Sector17Code` ではなく `S17`、
 信用残高のパスは `weekly-` が付かない。ゲート1を置いた意味がここにある。
 
-**まだ未確定**: `PAGINATION_KEY`。応答のトップレベルが `['data']` だけで、
-トークンが現れなかった。1日分が1ページに収まっているだけかもしれないし、
-キー名が違うのかもしれない。取り違えると1ページ目で打ち切られて
-**例外なしにデータが欠ける**ので、`fetch_paginated` は本体以外に文字列の
-キーが出てきたら止まるようにしてある。
-
-`margin_weekly` の列名も未確定（週末残高なので平日の日付では 0 行）。
+**まだ未確定**: `PAGINATION_KEY`。4エンドポイントとも応答のトップレベルは
+`['data']` だけで、4,443 行・4,257 行を返しても本体以外のキーが出なかった。
+1日分が1ページに収まっているだけらしいが、キー名そのものは確認できていない。
+取り違えると1ページ目で打ち切られて**例外なしにデータが欠ける**ので、
+`fetch_paginated` は本体以外に文字列のキーが出てきたら止まるようにしてある。
 
 ### フェーズ1をもう一度回すなら
 

@@ -116,6 +116,12 @@ PAGINATION_KEY = "pagination_key"
 #                 AdjC AdjVo MktCap ExRT
 #   master:       Date Code CoName CoNameEn S17 S17Nm S33 S33Nm ScaleCat
 #                 Mkt MktNm Mrgn MrgnNm ProdCat
+#   short_ratio:  Date S33 SellExShortVa ShrtWithResVa ShrtNoResVa
+#                 → 33業種単位。銘柄単位ではない
+#   margin_weekly: Date Code ShrtVol LongVol ShrtNegVol LongNegVol
+#                 ShrtStdVol LongStdVol IssType
+#                 → 銘柄単位・週次。金曜の日付で 4,257 行。
+#                   平日を指定すると 0 行が返るので注意
 # 業種コードは Sector17Code ではなく S17 だった。ここを間違えたまま回すと
 # build_sector_turnover が KeyError で止まる（黙って壊れはしない）。
 COLUMNS = {
