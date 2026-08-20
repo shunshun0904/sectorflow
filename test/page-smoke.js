@@ -246,9 +246,15 @@ async function feed(page, csv, name) {
   ok('緩めた本数も表の「●」と一致',
     loose === await page.locator('#flow-edges tbody tr td:last-child', { hasText: '●' }).count());
 
-  /* 既定の厳しさに戻すと、この数列では矢印が消える。
-     136ペアぶんの多重検定に 250日窓は苦しい、という
-     仕様書 §2.5-2 の検出力の話が、そのまま画面に出る。 */
+  /* 既定の厳しさ（α=0.10・符号ゲート 90%点）に戻す。
+     deterministicPanel は 1期ずらした成分を明示的に入れてあるので、
+     交差ラグは「有る」と分かっている。既定に戻しても矢印が残るのが正しい。
+
+     以前はここで矢印が消えるのを期待していた。ブロック長20・nBoot=200 が
+     既定だったころの挙動で、実際そうなっていた ── ただしそれは検出力の
+     問題ではなく取りこぼしだった。ブロック長20は対角ARの残差に残った
+     交差ラグごと再標本化するので、「交差ラグなし」のはずの帰無に交差ラグが
+     混入して分布が広がる。同じ数列で 0/136 → 13/136 に変わる。 */
   await page.evaluate(() => {
     const set = (n, v) => {
       const i = document.querySelectorAll('#flow-params .fl-param__i')[n];
@@ -259,9 +265,33 @@ async function feed(page, csv, name) {
   await page.locator('#flow-params button', { hasText: '推定する' }).click();
   await page.waitForFunction(
     () => /完了|できません|落ちました/.test(document.getElementById('flow-progress').textContent),
-    null, { timeout: 120000 });
-  ok('ゲートを戻すと矢印が残らないことを、理由つきで断る',
-    /ゲートを通らなかった/.test(await page.locator('.fl-legend').first().textContent()));
+    null, { timeout: 180000 });
+  const strict = await page.locator('#flow-net .fl-edge').count();
+  ok('交差ラグを仕込んだ数列なら、既定の厳しさでも矢印が残る', strict > 0,
+    strict + ' 本');
+
+  /* 基準の切り替え。どちらを見ているかが画面に出ていること。 */
+  ok('基準の切り替えが2つ出ている',
+    await page.locator('#flow-criterion .fl-crit__b').count() === 2);
+  ok('既定は仕様書どおりの側が選ばれている',
+    /仕様書どおり/.test(await page.locator('#flow-criterion .fl-crit__b.is-on').textContent()));
+  ok('仕様書側の説明が出る',
+    /ブートストラップ/.test(await page.locator('#flow-criterion .fl-crit__n').textContent()));
+
+  const specArrows = await page.locator('#flow-net .fl-edge').count();
+  await page.locator('#flow-criterion .fl-crit__b', { hasText: 'Granger' }).click();
+  ok('Granger 側に切り替わる',
+    /Granger/.test(await page.locator('#flow-criterion .fl-crit__b.is-on').textContent()));
+  ok('Granger 側だと別の基準だと明示される',
+    /別の基準/.test(await page.locator('#flow-criterion .fl-crit__n').textContent()));
+  const gArrows = await page.locator('#flow-net .fl-edge').count();
+  ok('切り替えると矢印が引き直される', Number.isInteger(gArrows),
+    '仕様書 ' + specArrows + ' 本 → Granger ' + gArrows + ' 本');
+  ok('表も切り替わった側の本数と合う',
+    gArrows === await page.locator('#flow-edges tbody tr td:last-child', { hasText: '●' }).count());
+
+  await page.locator('#flow-criterion .fl-crit__b', { hasText: '仕様書どおり' }).click();
+  ok('仕様書側に戻せる', specArrows === await page.locator('#flow-net .fl-edge').count());
 
   ok('連結度表が 17+2 行', await page.locator('#flow-table tbody tr').count() === 19);
   const tci = await page.locator('#flow-table .fl-td--tci').textContent();

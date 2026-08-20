@@ -408,12 +408,117 @@ head('11. 業種コードの表示名');
 }
 
 /* ══════════════════════════════════════════════════════════════════════ */
+head('12. Granger 因果（F 分布と、片方向の検出）');
+
+{
+  /* F 分布の上側確率。右辺は scipy.stats.f.sf の値をそのまま置いてある。
+     自前の不完全ベータを使っているので、ここがずれると p 値が全部ずれる。 */
+  const fCases = [
+    [1, 2, 100, 3.7152788213e-1],
+    [3.5, 2, 2000, 3.0382476908e-2],
+    [0.5, 2, 50, 6.0953087053e-1],
+    [10, 2, 2380, 4.7337057719e-5]
+  ];
+  let worst = 0;
+  for (const [f, d1, d2, want] of fCases) {
+    worst = Math.max(worst, Math.abs(F.fSf(f, d1, d2) - want) / want);
+  }
+  ok('F 分布の上側確率が scipy と一致する', worst < 1e-9,
+    '相対差 ' + worst.toExponential(2));
+
+  ok('F が 0 以下なら p = 1', F.fSf(0, 2, 100) === 1 && F.fSf(-1, 2, 100) === 1);
+  ok('betainc の端点', F.betainc(0, 2, 3) === 0 && F.betainc(1, 2, 3) === 1);
+
+  /* 片方向だけの交差ラグを仕込んだ系列を作る。
+     x0 は自分だけで決まり、x1 は x0 の1期前を見る。x2 は独立。
+     したがって 0 → 1 だけが Granger 因果を持つ。乱数は engine の
+     線形合同法（種固定）なので、実行するたびに同じ系列になる。 */
+  const rnd = F.rng(20260820);
+  const T = 1200;
+  const X = [];
+  for (let t = 0; t < T; t++) X.push([0, 0, 0]);
+  const g = () => {
+    /* 一様乱数2本から近似正規（Box-Muller） */
+    const u = Math.max(rnd(), 1e-12), v = rnd();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  };
+  for (let t = 1; t < T; t++) {
+    X[t][0] = 0.4 * X[t - 1][0] + g();
+    X[t][1] = 0.3 * X[t - 1][1] + 0.5 * X[t - 1][0] + g();   /* 0 が 1 を導く */
+    X[t][2] = 0.2 * X[t - 1][2] + g();                        /* 独立 */
+  }
+
+  const gm = F.grangerMatrix(X, 2);
+  ok('自己ラグの位置は NaN', Number.isNaN(gm.p[0][0]) && Number.isNaN(gm.p[1][1]));
+  ok('0 → 1 の交差ラグが見つかる', gm.p[1][0] < 1e-10,
+    'p = ' + gm.p[1][0].toExponential(2));
+  ok('1 → 0 は見つからない（逆向きは無い）', gm.p[0][1] > 0.01,
+    'p = ' + gm.p[0][1].toFixed(3));
+  ok('独立な2は、どちらの向きにも出ない',
+    gm.p[2][0] > 0.01 && gm.p[0][2] > 0.01 && gm.p[2][1] > 0.01 && gm.p[1][2] > 0.01);
+  ok('自由度が式どおり', gm.dofNum === 2 && gm.dofDen === (T - 2) - (1 + 3 * 2));
+
+  /* grangerEdges が片方向だけを拾い、双方向は落とすこと */
+  const fit = F.fitVar(X, 2, null);
+  const A = F.maRepresentation(fit.Phi, 10);
+  const th = F.gfevd(A, fit.Sigma, 10, 'scalar');
+  const psi = F.girfCumulative(A, fit.Sigma, 10);
+  const ge = F.grangerEdges(X, th, psi, ['a', 'b', 'c'], { p: 2, alpha: 0.10 });
+  ok('片方向のペアだけがエッジになる', ge.edges.length === 1,
+    ge.edges.length + ' 本');
+  ok('向きは 0 → 1（a が b を導く）',
+    ge.edges[0].driver === 'a' && ge.edges[0].follower === 'b');
+
+  /* 双方向に依存させると、どちらが先か言えないので落ちるはず */
+  const Y = [];
+  for (let t = 0; t < T; t++) Y.push([0, 0, 0]);
+  for (let t = 1; t < T; t++) {
+    Y[t][0] = 0.3 * Y[t - 1][0] + 0.45 * Y[t - 1][1] + g();
+    Y[t][1] = 0.3 * Y[t - 1][1] + 0.45 * Y[t - 1][0] + g();
+    Y[t][2] = 0.2 * Y[t - 1][2] + g();
+  }
+  const gm2 = F.grangerMatrix(Y, 2);
+  ok('双方向の依存は、両向きとも検出される',
+    gm2.p[1][0] < 1e-6 && gm2.p[0][1] < 1e-6);
+  const fit2 = F.fitVar(Y, 2, null);
+  const A2 = F.maRepresentation(fit2.Phi, 10);
+  const ge2 = F.grangerEdges(Y, F.gfevd(A2, fit2.Sigma, 10, 'scalar'),
+    F.girfCumulative(A2, fit2.Sigma, 10), ['a', 'b', 'c'], { p: 2, alpha: 0.10 });
+  ok('双方向のペアは矢印にしない', ge2.edges.length === 0,
+    ge2.edges.length + ' 本');
+}
+
+/* ══════════════════════════════════════════════════════════════════════ */
+head('13. ブートストラップの既定値');
+
+{
+  /* block の既定を 20 から 1 に変えた。20 は対角 AR の残差に残った
+     交差ラグごと再標本化してしまい、帰無に交差ラグが混入する。
+     既定が変わっていることを固定しておく（黙って戻らないように）。 */
+  const rnd2 = F.rng(7);
+  const T2 = 300, Z = [];
+  for (let t = 0; t < T2; t++) Z.push([rnd2() - 0.5, rnd2() - 0.5, rnd2() - 0.5]);
+  const b = F.bootstrapNet(Z, { p: 1, H: 5, nBoot: 12 });
+  ok('nBoot が渡した数だけ回る', b.nets.length === 12);
+  ok('帰無の net は反対称', Math.abs(b.nets[0][0][1] + b.nets[0][1][0]) < 1e-12);
+
+  /* BH が rank1 で要求する閾値を、ブートストラップ p 値が表現できるか。
+     m 本の検定なら alpha/m、p 値の最小値は 1/(nBoot+1)。 */
+  const m = 136, alpha = 0.10;
+  ok('既定の nBoot=2000 なら 136 ペアの BH 閾値を表現できる',
+    1 / (2000 + 1) < alpha / m,
+    '最小 p ' + (1 / 2001).toFixed(5) + ' < 閾値 ' + (alpha / m).toFixed(5));
+  ok('旧既定の nBoot=200 では表現できなかった', 1 / (200 + 1) > alpha / m,
+    '最小 p ' + (1 / 201).toFixed(5) + ' > 閾値 ' + (alpha / m).toFixed(5));
+}
+
+/* ══════════════════════════════════════════════════════════════════════ */
 console.log('\n' + '═'.repeat(60));
 if (bad) {
   console.log('❌ ' + bad + ' 件が通らなかった');
   process.exit(1);
 }
-console.log('✅ すべて通った（乱数不使用・固定行列に対する恒等式のみ）');
+console.log('✅ すべて通った（固定行列の恒等式と、種を固定した系列での検出）');
 console.log('   これは実装が式どおりであることの確認であって、');
 console.log('   手法が現実の売買代金に対して妥当だという証拠ではない。');
 console.log('   外部検証は仕様書 §9 フェーズ4のゲート（2020年3月の');
