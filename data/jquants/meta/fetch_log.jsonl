@@ -1,1 +1,6 @@
 {"ts": "2026-08-20T02:33:32", "dataset": "master", "rows": 497031, "path": "data/jquants/raw/master/master_changelog.parquet"}
+{"ts": "2026-08-20T03:25:39", "dataset": "daily_quotes", "year": 2016, "month": 8, "rows": 30538, "path": "data/jquants/raw/daily_quotes/year=2016/2016-08.parquet"}
+{"ts": "2026-08-20T03:26:59", "dataset": "daily_quotes", "year": 2016, "month": 9, "rows": 76381, "path": "data/jquants/raw/daily_quotes/year=2016/2016-09.parquet"}
+{"ts": "2026-08-20T03:28:17", "dataset": "daily_quotes", "year": 2016, "month": 10, "rows": 76321, "path": "data/jquants/raw/daily_quotes/year=2016/2016-10.parquet"}
+{"ts": "2026-08-20T03:29:35", "dataset": "daily_quotes", "year": 2016, "month": 11, "rows": 76299, "path": "data/jquants/raw/daily_quotes/year=2016/2016-11.parquet"}
+{"ts": "2026-08-20T03:30:59", "dataset": "daily_quotes", "year": 2016, "month": 12, "rows": 80343, "path": "data/jquants/raw/daily_quotes/year=2016/2016-12.parquet"}
