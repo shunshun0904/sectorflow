@@ -112,3 +112,11 @@
 {"ts": "2026-08-20T09:46:29", "dataset": "daily_quotes", "year": 2025, "month": 10, "rows": 97117, "path": "data/jquants/raw/daily_quotes/year=2025/2025-10.parquet"}
 {"ts": "2026-08-20T09:47:41", "dataset": "daily_quotes", "year": 2025, "month": 11, "rows": 79574, "path": "data/jquants/raw/daily_quotes/year=2025/2025-11.parquet"}
 {"ts": "2026-08-20T09:49:06", "dataset": "daily_quotes", "year": 2025, "month": 12, "rows": 97483, "path": "data/jquants/raw/daily_quotes/year=2025/2025-12.parquet"}
+{"ts": "2026-08-20T09:50:26", "dataset": "daily_quotes", "year": 2026, "month": 1, "rows": 84260, "path": "data/jquants/raw/daily_quotes/year=2026/2026-01.parquet"}
+{"ts": "2026-08-20T09:51:37", "dataset": "daily_quotes", "year": 2026, "month": 2, "rows": 79857, "path": "data/jquants/raw/daily_quotes/year=2026/2026-02.parquet"}
+{"ts": "2026-08-20T09:52:58", "dataset": "daily_quotes", "year": 2026, "month": 3, "rows": 93345, "path": "data/jquants/raw/daily_quotes/year=2026/2026-03.parquet"}
+{"ts": "2026-08-20T09:54:20", "dataset": "daily_quotes", "year": 2026, "month": 4, "rows": 93437, "path": "data/jquants/raw/daily_quotes/year=2026/2026-04.parquet"}
+{"ts": "2026-08-20T09:55:32", "dataset": "daily_quotes", "year": 2026, "month": 5, "rows": 80067, "path": "data/jquants/raw/daily_quotes/year=2026/2026-05.parquet"}
+{"ts": "2026-08-20T09:56:56", "dataset": "daily_quotes", "year": 2026, "month": 6, "rows": 97803, "path": "data/jquants/raw/daily_quotes/year=2026/2026-06.parquet"}
+{"ts": "2026-08-20T09:58:21", "dataset": "daily_quotes", "year": 2026, "month": 7, "rows": 97696, "path": "data/jquants/raw/daily_quotes/year=2026/2026-07.parquet"}
+{"ts": "2026-08-20T09:59:19", "dataset": "daily_quotes", "year": 2026, "month": 8, "rows": 57771, "path": "data/jquants/raw/daily_quotes/year=2026/2026-08.parquet"}
