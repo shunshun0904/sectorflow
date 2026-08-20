@@ -296,6 +296,76 @@ finally:
     J._request = _orig_request
 
 # ═══════════════════════════════════════════════════════════════════════
+head("4bis. 契約範囲外の 400 を「取れない」として扱う")
+
+# J-Quants は契約範囲外の日付に 400 を返し、本文で範囲を教えてくる。
+# 10年ローリングなので古い側の境界は毎日動く。これを致命的エラーに
+# すると、範囲の1日手前を指定しただけで10年分の取得が止まる。
+# 実際そうなって backfill が26秒で落ちた。
+
+BODY = ('{"message": "Your subscription covers the following dates: '
+        '2016-08-20 ~ . If you want more data, please check other plans"}')
+
+class _Resp:
+    def __init__(self, code, text): self.status_code, self.text = code, text
+    headers = {}
+    def json(self): return {"data": []}
+
+import requests as _rq
+_orig_get = _rq.get
+try:
+    _rq.get = lambda *a, **k: _Resp(400, BODY)
+    import os as _os
+    _os.environ["JQUANTS_API"] = "dummy"
+    try:
+        J._request("/v2/equities/bars/daily", {"date": "2016-01-04"})
+        ok("契約範囲外は OutOfCoverage を投げる", False, "投げなかった")
+    except J.OutOfCoverage as e:
+        ok("契約範囲外は OutOfCoverage を投げる", True)
+        ok("範囲の開始日を読み取る", e.start == "2016-08-20", e.start)
+        ok("終端が空でも壊れない", e.end is None)
+    except RuntimeError as e:
+        ok("契約範囲外は OutOfCoverage を投げる", False, f"RuntimeError: {e}")
+finally:
+    _rq.get = _orig_get
+    _os.environ.pop("JQUANTS_API", None)
+    J.COVERAGE["start"] = J.COVERAGE["end"] = None
+
+# 日次ループが、境界を1回学んだら手前をまとめて飛ばすこと
+root2 = Path(tempfile.mkdtemp(prefix="jq-cov-"))
+try:
+    calls = []
+    _orig_fp = J.fetch_paginated
+
+    def fake_fp(dataset, params):
+        d = params["date"]
+        calls.append(d)
+        if d < "2016-08-20":
+            raise J.OutOfCoverage("範囲外", "2016-08-20", None)
+        return pd.DataFrame({
+            J.COLUMNS["date"]: [d], J.COLUMNS["code"]: ["1000"],
+            J.COLUMNS["turnover"]: [1.0],
+        })
+
+    J.fetch_paginated = fake_fp
+    J.fetch_daily_quotes_range(root2, "2016-01-01", "2016-08-31",
+                               sleep=0, verbose=False)
+    before = [d for d in calls if d < "2016-08-20"]
+    after = [d for d in calls if d >= "2016-08-20"]
+    ok("境界より前を叩くのは1回だけで止める", len(before) == 1, f"{len(before)} 回")
+    ok("境界より後は全部叩く", len(after) >= 8, f"{len(after)} 回")
+
+    got = pd.read_parquet(
+        J.storage_paths(root2)["raw_quotes"] / "year=2016" / "2016-08.parquet")
+    ok("境界以降のぶんは保存される", len(got) == len(after), f"{len(got)} 行")
+    ok("保存されたのは境界以降だけ",
+       got[J.COLUMNS["date"]].min() >= "2016-08-20", got[J.COLUMNS["date"]].min())
+finally:
+    J.fetch_paginated = _orig_fp
+    J.COVERAGE["start"] = J.COVERAGE["end"] = None
+    shutil.rmtree(root2, ignore_errors=True)
+
+# ═══════════════════════════════════════════════════════════════════════
 head("4c. 実測スキーマとの突合（2026-08-20 の probe 結果）")
 
 ok("売買代金は Va", J.COLUMNS["turnover"] == "Va")

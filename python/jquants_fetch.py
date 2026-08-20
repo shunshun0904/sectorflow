@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta
@@ -197,6 +198,32 @@ def load_config() -> None:
     print(f"[config] {p.name} を読み込みました（{cfg.get('probed_at', '?')} 時点）")
 
 
+class OutOfCoverage(RuntimeError):
+    """契約している期間の外を要求した。
+
+    J-Quants は契約範囲外の日付に対して 400 を返し、本文で
+    「Your subscription covers the following dates: YYYY-MM-DD ~ 」と
+    教えてくれる。10年ローリングなので、古い側の境界は毎日動く。
+
+    これは「取れない」であって「壊れた」ではないので、普通の
+    RuntimeError と分けておく。呼ぶ側は境界まで日付を進めればよい。
+    """
+
+    def __init__(self, message: str, start: str | None = None,
+                 end: str | None = None):
+        super().__init__(message)
+        self.start = start
+        self.end = end
+
+
+# 実際に返ってきた契約範囲。最初の 400 で埋まる。
+COVERAGE: dict[str, str | None] = {"start": None, "end": None}
+
+_COVERAGE_RE = re.compile(
+    r"covers the following dates:\s*(\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})?"
+)
+
+
 def _request(path: str, params: dict | None = None,
              raise_on_error: bool = True) -> dict | None:
     """GET 一発。429 / 5xx は指数バックオフで再試行する。
@@ -222,6 +249,19 @@ def _request(path: str, params: dict | None = None,
             time.sleep(sleep)
             wait = min(wait * 2, 120)
             continue
+
+        # 契約範囲外。日付を進めれば取れるので、他の 4xx と区別する。
+        # raise_on_error に関係なく投げる ── probe が「通らず」と誤解して
+        # 別のパスを試し始めるのを避けるため。
+        if r.status_code == 400:
+            m = _COVERAGE_RE.search(r.text)
+            if m:
+                start, end = m.group(1), m.group(2)
+                if COVERAGE["start"] is None:
+                    COVERAGE["start"], COVERAGE["end"] = start, end
+                raise OutOfCoverage(
+                    f"契約範囲は {start} 〜 {end or '（現在まで）'}。"
+                    f"要求 {params} はその外です。", start, end)
 
         if not raise_on_error:
             return None
@@ -372,6 +412,9 @@ def probe_schema(sample_date: str | None = None,
             for params in plist:
                 try:
                     raw = _request(path, params, raise_on_error=False)
+                except OutOfCoverage as exc:
+                    print(f"  {path} {params} … 契約範囲外: {exc}")
+                    continue
                 except RuntimeError as exc:
                     print(f"  {path} {params} … {exc}")
                     continue
@@ -644,8 +687,16 @@ def fetch_daily_quotes_range(
     seen_cache: dict[tuple[int, int], set[str]] = {}
     n_skip = 0
 
+    # 契約範囲の外は、何度叩いても 400 が返るだけ。1回で学習して飛ばす。
+    floor = COVERAGE["start"]
+    n_out = 0
+
     for i, d in enumerate(days, 1):
         y, m = int(d[:4]), int(d[5:7])
+
+        if floor and d < floor:
+            n_out += 1
+            continue
 
         if skip_existing:
             if (y, m) not in seen_cache:
@@ -654,7 +705,17 @@ def fetch_daily_quotes_range(
                 n_skip += 1
                 continue
 
-        df = fetch_paginated("daily_quotes", {"date": d})
+        try:
+            df = fetch_paginated("daily_quotes", {"date": d})
+        except OutOfCoverage as exc:
+            n_out += 1
+            if exc.start and (floor is None or exc.start > floor):
+                floor = exc.start
+                if verbose:
+                    print(f"  契約範囲は {exc.start} から。"
+                          f"それより前は飛ばします")
+            continue
+
         if verbose and i % 20 == 0:
             print(f"  {i}/{len(days)}  {d}  {len(df)}行")
         if not df.empty:
@@ -676,6 +737,9 @@ def fetch_daily_quotes_range(
 
     if verbose and n_skip:
         print(f"  （既に取れていた {n_skip} 日は飛ばしました）")
+    if verbose and n_out:
+        print(f"  （契約範囲外の {n_out} 日は飛ばしました。"
+              f"範囲は {floor or '?'} から）")
 
 
 def fetch_simple_range(
@@ -701,7 +765,7 @@ def fetch_simple_range(
             break
         try:
             df = fetch_paginated(dataset, params)
-        except RuntimeError as exc:
+        except (OutOfCoverage, RuntimeError) as exc:
             if verbose:
                 print(f"  {params} は通らず: {exc}")
             continue
@@ -725,6 +789,8 @@ def fetch_simple_range(
     for d in business_days(start, end):
         try:
             df = fetch_paginated(dataset, {"date": d})
+        except OutOfCoverage:
+            continue
         except RuntimeError:
             continue
         if not df.empty:
@@ -764,6 +830,8 @@ def fetch_master_snapshots(
     for n, d in enumerate(dates, 1):
         try:
             df = fetch_paginated("master", {"date": d})
+        except OutOfCoverage:
+            continue                      # 契約範囲外。静かに飛ばす
         except RuntimeError as exc:
             if verbose:
                 print(f"  {d}: {exc}")
