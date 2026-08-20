@@ -65,13 +65,13 @@ import requests
 
 BASE_URL = "https://api.jquants.com"
 
+# 2026-08-20 に probe で実測した値（run #2）。推測ではない。
 ENDPOINTS = {
     "daily_quotes": "/v2/equities/bars/daily",
     "master": "/v2/equities/master",
     "short_ratio": "/v2/markets/short-ratio",
-    # 信用取引週末残高。スタンダードで10年前まで使える（仕様書 §3.2）。
-    # パスは未確認。probe の候補で当てること。
-    "margin_weekly": "/v2/markets/weekly-margin-interest",
+    # 信用取引週末残高。weekly- が付くと 404 だった。実測は margin-interest。
+    "margin_weekly": "/v2/markets/margin-interest",
 }
 
 # probe が順に試す候補。当たったものを --write-config で保存できる。
@@ -94,30 +94,38 @@ ENDPOINT_CANDIDATES = {
         "/v2/markets/short-selling",
     ],
     "margin_weekly": [
+        "/v2/markets/margin-interest",          # 実測で通ったもの
         "/v2/markets/weekly-margin-interest",
         "/v2/markets/weekly_margin_interest",
-        "/v2/markets/margin-interest",
     ],
 }
 
 # レスポンス JSON のデータ本体キー。エンドポイントごとに異なる可能性がある。
+# 実測: 4エンドポイントとも本体は "data"。トップレベルは ['data'] だけだった。
 RESULT_KEY = {
-    "daily_quotes": None,   # None = 自動判定（リスト値を持つ唯一のキーを探す）
-    "master": None,
-    "short_ratio": None,
-    "margin_weekly": None,
+    "daily_quotes": "data",
+    "master": "data",
+    "short_ratio": "data",
+    "margin_weekly": "data",
 }
 
 PAGINATION_KEY = "pagination_key"
 
+# 実測済み（2026-08-20）。
+#   daily_quotes: Date Code O H L C UL LL Vo Va AdjFactor AdjO AdjH AdjL
+#                 AdjC AdjVo MktCap ExRT
+#   master:       Date Code CoName CoNameEn S17 S17Nm S33 S33Nm ScaleCat
+#                 Mkt MktNm Mrgn MrgnNm ProdCat
+# 業種コードは Sector17Code ではなく S17 だった。ここを間違えたまま回すと
+# build_sector_turnover が KeyError で止まる（黙って壊れはしない）。
 COLUMNS = {
     "date": "Date",
     "code": "Code",
-    "turnover": "Va",     # 売買代金。V1 の TurnoverValue に相当（要突合）
+    "turnover": "Va",     # 売買代金。実測で確認
     "volume": "Vo",
     "close": "C",
-    "sector17": "Sector17Code",   # master 側。V2 で短縮されている可能性あり
-    "sector33": "Sector33Code",
+    "sector17": "S17",
+    "sector33": "S33",
 }
 
 TIMEOUT = 60
@@ -243,19 +251,59 @@ def _extract_records(payload: dict, dataset: str) -> list[dict]:
     return payload[candidates[0]]
 
 
+def _body_key(payload: dict, dataset: str) -> str:
+    """レスポンスのうち、データ本体が入っているキー名を返す。"""
+    key = RESULT_KEY.get(dataset)
+    if key is not None:
+        return key
+    cands = [k for k, v in payload.items()
+             if isinstance(v, list) and k != PAGINATION_KEY]
+    return cands[0] if len(cands) == 1 else ""
+
+
 def fetch_paginated(dataset: str, params: dict) -> pd.DataFrame:
-    """ページネーションを追い切って 1 つの DataFrame にまとめる。"""
+    """ページネーションを追い切って 1 つの DataFrame にまとめる。
+
+    PAGINATION_KEY の名前が実物と違うと、1ページ目だけ取って
+    「取り切った」と勘違いする。これは例外を出さないまま
+    データを落とすので、いちばん見つけにくい壊れ方になる。
+
+    そこで、本体キー以外に文字列の値を持つキーがレスポンスに現れ、
+    それが PAGINATION_KEY でないときは、続きがあるとみなして落とす。
+    黙って欠けるより、止まって名前を教えてくれる方がよい。
+    """
     path = ENDPOINTS[dataset]
     records: list[dict] = []
     p = dict(params)
+    pages = 0
 
     while True:
         payload = _request(path, p)
+        body = _body_key(payload, dataset)
         records.extend(_extract_records(payload, dataset))
+        pages += 1
+
         token = payload.get(PAGINATION_KEY)
+
         if not token:
+            unknown = [
+                k for k, v in payload.items()
+                if k != body and k != PAGINATION_KEY
+                and isinstance(v, str) and v
+            ]
+            if unknown:
+                raise RuntimeError(
+                    f"{dataset}: 見覚えのないキーが返っています: {unknown}\n"
+                    f"これがページネーションのトークンなら、いまの設定"
+                    f"（PAGINATION_KEY = {PAGINATION_KEY!r}）では続きを取りに行けず、"
+                    f"{len(records)}行で打ち切られます。\n"
+                    f"PAGINATION_KEY を実物に合わせてから回し直してください。"
+                )
             break
+
         p[PAGINATION_KEY] = token
+        if pages > 10000:
+            raise RuntimeError(f"{dataset}: ページ数が異常です。無限ループの疑い。")
 
     return pd.DataFrame(records)
 
@@ -287,6 +335,20 @@ def probe_schema(sample_date: str | None = None,
             d -= timedelta(days=1)
         sample_date = d.isoformat()
 
+    # 週末残高は週次なので、平日の日付では 0 行が返る。金曜も試す。
+    d0 = datetime.strptime(sample_date, "%Y-%m-%d").date()
+    fridays = []
+    d = d0
+    while len(fridays) < 3:
+        if d.weekday() == 4:
+            fridays.append(d.isoformat())
+        d -= timedelta(days=1)
+
+    PARAM_CANDIDATES = {
+        "margin_weekly": [{"date": f} for f in fridays] + [{"date": sample_date}, {}],
+    }
+    DEFAULT_PARAMS = [{"date": sample_date}, {}]
+
     print(f"サンプル日: {sample_date}")
     print(f"BASE_URL  : {BASE_URL}")
     print()
@@ -297,10 +359,11 @@ def probe_schema(sample_date: str | None = None,
         print("=" * 72)
         print(f"[{dataset}]")
         cands = ENDPOINT_CANDIDATES.get(dataset, [ENDPOINTS[dataset]])
+        plist = PARAM_CANDIDATES.get(dataset, DEFAULT_PARAMS)
+        best = None          # 行が取れたもの。無ければ 200 が返った最初のもの
 
         for path in cands:
-            # 日付パラメータの名前も実装差がありうるので、素直に date で試す
-            for params in ({"date": sample_date}, {}):
+            for params in plist:
                 try:
                     raw = _request(path, params, raise_on_error=False)
                 except RuntimeError as exc:
@@ -310,43 +373,64 @@ def probe_schema(sample_date: str | None = None,
                     print(f"  {path} {params} … 通らず")
                     continue
 
-                print(f"  ✅ {path}  params={params}")
-                print(f"     トップレベルのキー: {list(raw.keys())}")
                 try:
                     df = pd.DataFrame(_extract_records(raw, dataset))
                 except RuntimeError as exc:
-                    print(f"     本体キーの判定に失敗: {exc}")
-                    break
+                    print(f"  {path} {params} … 本体キーの判定に失敗: {exc}")
+                    continue
 
                 body_key = RESULT_KEY.get(dataset) or next(
                     (k for k, v in raw.items()
                      if isinstance(v, list) and k != PAGINATION_KEY), None)
 
-                print(f"     行数: {len(df)}")
-                print("     カラム:")
-                for c in df.columns:
-                    if show_samples:
-                        ex = df[c].iloc[0] if len(df) else None
-                        print(f"       {c:<24} {str(df[c].dtype):<10} 例: {ex!r}")
-                    else:
-                        print(f"       {c:<24} {str(df[c].dtype)}")
-                if not show_samples:
-                    print("     （中身は出していません。見るなら --show-samples）")
+                # 本体以外のキー。ページネーションのトークンがここに出る。
+                others = {k: type(v).__name__ for k, v in raw.items() if k != body_key}
 
-                found[dataset] = {
-                    "path": path,
-                    "params": params,
-                    "result_key": body_key,
-                    "columns": list(df.columns),
-                    "rows": len(df),
-                    "has_pagination": PAGINATION_KEY in raw,
+                rec = {
+                    "path": path, "params": params, "result_key": body_key,
+                    "columns": list(df.columns), "rows": len(df),
+                    "keys": list(raw.keys()), "other_keys": others,
+                    "df": df,
                 }
-                break
-            if dataset in found:
+                if len(df):
+                    best = rec
+                    break
+                print(f"  △ {path} {params} … 通ったが 0 行")
+                if best is None:
+                    best = rec
+            if best is not None and best["rows"]:
                 break
 
-        if dataset not in found:
+        if best is None:
             print(f"  ❌ どの候補も通りませんでした: {cands}")
+            continue
+
+        df = best.pop("df")
+        print(f"  ✅ {best['path']}  params={best['params']}")
+        print(f"     トップレベルのキー: {best['keys']}")
+        print(f"     行数: {best['rows']}")
+        print("     カラム:")
+        for c in df.columns:
+            if show_samples:
+                ex = df[c].iloc[0] if len(df) else None
+                print(f"       {c:<24} {str(df[c].dtype):<10} 例: {ex!r}")
+            else:
+                print(f"       {c:<24} {str(df[c].dtype)}")
+        if not show_samples:
+            print("     （中身は出していません。見るなら --show-samples）")
+
+        # ページネーション。ここを取り違えると黙ってデータが欠ける
+        if best["other_keys"]:
+            print(f"     本体以外のキー: {best['other_keys']}")
+            if PAGINATION_KEY in best["other_keys"]:
+                print(f"     → PAGINATION_KEY = {PAGINATION_KEY!r} は実在します")
+            else:
+                print(f"     ⚠ PAGINATION_KEY = {PAGINATION_KEY!r} が見当たりません。"
+                      f"上のキーのどれかがトークンなら、そちらに直すこと")
+        else:
+            print(f"     本体以外のキーなし（この応答は1ページで収まっている）")
+
+        found[dataset] = best
 
     print("=" * 72)
 
@@ -380,6 +464,17 @@ def probe_schema(sample_date: str | None = None,
         p = Path(__file__).with_name(CONFIG_NAME)
         p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n書き出しました: {p}（認証情報は含みません）")
+
+    # ページネーションの総括。ここが未確定のまま10年分を回すのは危ない
+    seen_pag = {d: (PAGINATION_KEY in f["other_keys"]) for d, f in found.items()}
+    if any(seen_pag.values()):
+        print(f"ページネーション: {PAGINATION_KEY!r} を実際に確認しました")
+    else:
+        print(f"ページネーション: どの応答にも {PAGINATION_KEY!r} が出ませんでした。")
+        print("  1日分が1ページに収まっているだけかもしれないし、キー名が")
+        print("  違うのかもしれません。fetch_paginated は、本体以外に文字列の")
+        print("  キーが出てきたら止まるようにしてあるので、黙って欠けることは")
+        print("  ありませんが、10年分を回す前に一度は確認しておくこと。")
 
     missing = [d for d in ENDPOINT_CANDIDATES if d not in found]
     if missing:

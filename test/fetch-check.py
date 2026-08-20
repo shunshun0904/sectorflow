@@ -229,6 +229,72 @@ finally:
     shutil.rmtree(root, ignore_errors=True)
 
 # ═══════════════════════════════════════════════════════════════════════
+head("4b. ページネーションの取りこぼし防止")
+
+# HTTP は使わず、_request を差し替えて応答の形だけを与える。
+# ここで見たいのは「続きがあるのに気付かず打ち切らないか」で、
+# それは例外を出さずにデータが欠ける、いちばん見つけにくい壊れ方になる。
+_orig_request = J._request
+try:
+    calls = {"n": 0}
+
+    def fake_single(path, params=None, raise_on_error=True):
+        calls["n"] += 1
+        return {"data": [{"Date": "2026-08-19", "Code": "1000", "Va": 1.0}]}
+
+    J._request = fake_single
+    df = J.fetch_paginated("daily_quotes", {"date": "2026-08-19"})
+    ok("1ページで終わる応答をそのまま読む", len(df) == 1 and calls["n"] == 1)
+
+    # 2ページに分かれている。PAGINATION_KEY が実物と一致している場合。
+    calls["n"] = 0
+
+    def fake_paged(path, params=None, raise_on_error=True):
+        calls["n"] += 1
+        if params and params.get(J.PAGINATION_KEY):
+            return {"data": [{"Code": "2000"}]}
+        return {"data": [{"Code": "1000"}], J.PAGINATION_KEY: "tok"}
+
+    J._request = fake_paged
+    df = J.fetch_paginated("daily_quotes", {"date": "2026-08-19"})
+    ok("トークンを追って2ページ目まで取る", len(df) == 2 and calls["n"] == 2,
+       f"{len(df)} 行 / {calls['n']} 回")
+
+    # キー名が実物と違う場合。黙って1ページで終わらせてはいけない。
+    def fake_unknown(path, params=None, raise_on_error=True):
+        return {"data": [{"Code": "1000"}], "nextToken": "abc"}
+
+    J._request = fake_unknown
+    try:
+        J.fetch_paginated("daily_quotes", {"date": "2026-08-19"})
+        ok("見覚えのないトークンで止まる", False, "止まらなかった（データが欠ける）")
+    except RuntimeError as e:
+        ok("見覚えのないトークンで止まる", True)
+        ok("止まった理由とキー名を言う",
+           "nextToken" in str(e) and J.PAGINATION_KEY in str(e))
+
+    # 本体以外でも、空文字や非文字列は続きの合図ではない
+    def fake_noise(path, params=None, raise_on_error=True):
+        return {"data": [{"Code": "1000"}], "message": "", "count": 1}
+
+    J._request = fake_noise
+    df = J.fetch_paginated("daily_quotes", {"date": "2026-08-19"})
+    ok("空文字や数値のキーは続きの合図にしない", len(df) == 1)
+finally:
+    J._request = _orig_request
+
+# ═══════════════════════════════════════════════════════════════════════
+head("4c. 実測スキーマとの突合（2026-08-20 の probe 結果）")
+
+ok("売買代金は Va", J.COLUMNS["turnover"] == "Va")
+ok("業種コードは S17 / S33",
+   J.COLUMNS["sector17"] == "S17" and J.COLUMNS["sector33"] == "S33")
+ok("信用残高は margin-interest",
+   J.ENDPOINTS["margin_weekly"] == "/v2/markets/margin-interest")
+ok("本体キーは data",
+   all(v == "data" for v in J.RESULT_KEY.values()), J.RESULT_KEY)
+
+# ═══════════════════════════════════════════════════════════════════════
 head("5. 認証まわり")
 
 import os
