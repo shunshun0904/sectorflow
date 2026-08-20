@@ -75,6 +75,38 @@ jobs:
 
           python python/jquants_fetch.py probe ${args}
 
+      # 実測スキーマは Drive の meta/ にも置く。取得のワークフローが
+      # そこから読むので、手でコピーして回す手間が要らなくなる。
+      # このファイルはエンドポイントのパスとカラム名だけで、
+      # 市場データも認証情報も含まない。
+      # secrets を step の if: で直接見るのは環境によって当てにならないので、
+      # 一度 run の中で判定して output に落とす。
+      - name: Drive の設定があるか見る
+        id: drive
+        env:
+          RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
+        run: |
+          if [ -n "${RCLONE_CONF_BASE64}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "RCLONE_CONF_BASE64 が無いので、結果は artifact だけに出します"
+          fi
+
+      - name: 実測スキーマを Drive に置く
+        if: steps.drive.outputs.ready == 'true'
+        env:
+          RCLONE_CONF_BASE64: ${{ secrets.RCLONE_CONF_BASE64 }}
+          DRIVE_REMOTE: ${{ vars.DRIVE_REMOTE || 'gdrive:jquants' }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+          mkdir -p ~/.config/rclone
+          printf '%s' "${RCLONE_CONF_BASE64}" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          rclone copy python/jquants_schema.json "${DRIVE_REMOTE}/meta" -q
+          rm -f ~/.config/rclone/rclone.conf
+          echo "${DRIVE_REMOTE}/meta/jquants_schema.json に置きました" >> "$GITHUB_STEP_SUMMARY"
+
       - name: 突合結果を持ち帰る
         if: always()
         uses: actions/upload-artifact@v4

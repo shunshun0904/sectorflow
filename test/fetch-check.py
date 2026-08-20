@@ -159,6 +159,36 @@ try:
        not panel.equals(naive))
 
     # ═══════════════════════════════════════════════════════════════
+    head("3b. パネルの差分更新（日次運用）")
+
+    # 日次では全期間を組み直さない。既存パネルの続きだけを足す。
+    # そこで出る答えが、全部組み直したものと一致していなければならない。
+    # ずれると、毎日少しずつ静かに狂っていく。
+    full = J.build_sector_turnover(root, [2020], "sector17", as_of=True)
+
+    # いったん5月までの状態に巻き戻して保存し、そこから差分で7月を足す
+    out_p = J.storage_paths(root)["interim"] / "sector_turnover_sector17.parquet"
+    full.loc[full.index <= pd.Timestamp("2020-06-01")].to_parquet(
+        out_p, compression="zstd")
+    before = pd.read_parquet(out_p)
+    ok("巻き戻した状態は1日ぶん", len(before) == 1, f"{len(before)} 日")
+
+    appended = J.build_sector_turnover(root, [2020], "sector17",
+                                       as_of=True, append=True)
+    ok("差分で7月が足される", len(appended) == 2, f"{len(appended)} 日")
+    ok("全部組み直したものと一致する",
+       appended.sort_index().equals(full.sort_index()),
+       "差分 vs 全体")
+
+    # もう一度回しても増えない（冪等）
+    again = J.build_sector_turnover(root, [2020], "sector17",
+                                    as_of=True, append=True)
+    ok("もう一度回しても増えない", len(again) == 2, f"{len(again)} 日")
+
+    # 全体を組み直す側は append を通っていないので、元に戻しておく
+    J.build_sector_turnover(root, [2020], "sector17", as_of=True)
+
+    # ═══════════════════════════════════════════════════════════════
     head("4. ブラウザに渡す CSV")
 
     out = root / "panel.csv"

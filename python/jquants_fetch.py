@@ -731,6 +731,7 @@ def build_sector_turnover(
     years: list[int] | None = None,
     sector_col: str = "sector17",
     as_of: bool = True,
+    append: bool = False,
 ) -> pd.DataFrame:
     """業種別日次売買代金パネルを作る（interim/ に保存）。
 
@@ -740,6 +741,14 @@ def build_sector_turnover(
 
     as_of=False は「最新の業種コードで全期間を集計する」暫定版。
     比較のために残してあるが、本番の結論に使わないこと。
+
+    append=True なら、既にあるパネルの最終日より後の日だけを足す。
+    日次運用でこれを使う。全期間を組み直すには10年ぶんの生データを
+    手元に降ろす必要があり、Drive との往復が毎日 350MB になる。
+    差分なら当月ぶんとマスタだけで済む。
+
+    ただし append は **業種の付け替えを遡って直さない**。マスタが
+    後から訂正された場合は、append を外して組み直すこと。
     """
     paths = storage_paths(root)
     tv_col = COLUMNS["turnover"]
@@ -757,11 +766,29 @@ def build_sector_turnover(
             f"master に {sec_col} がありません。あるのは {list(master.columns)}。\n"
             "probe の出力に合わせて COLUMNS['%s'] を直してください。" % sector_col)
 
+    suffix = "" if as_of else "_latestcode"
+    out_path = paths["interim"] / f"sector_turnover_{sector_col}{suffix}.parquet"
+
+    prev_panel = None
+    since = None
+    if append and out_path.exists():
+        prev_panel = pd.read_parquet(out_path)
+        prev_panel.index = pd.to_datetime(prev_panel.index)
+        if len(prev_panel):
+            since = prev_panel.index.max()
+            print(f"  既存パネルの最終日: {since.date()}。これより後だけ足します。")
+
     if years is None:
         years = sorted(int(p.name.split("=")[1])
                        for p in paths["raw_quotes"].glob("year=*"))
         if not years:
             raise FileNotFoundError("株価データがありません。先に bulk を回してください。")
+    # 差分のときは、その年以降のファイルだけ読めばよい
+    if since is not None:
+        years = [y for y in years if y >= since.year]
+        if not years:
+            print("  足す年がありません。")
+            return prev_panel
 
     frames = []
     for y in years:
@@ -774,6 +801,12 @@ def build_sector_turnover(
     q = pd.concat(frames, ignore_index=True)
     q["_d"] = pd.to_datetime(q[date_col])
     q = q.dropna(subset=["_d", tv_col])
+
+    if since is not None:
+        q = q[q["_d"] > since]
+        if q.empty:
+            print("  新しい日はありませんでした。")
+            return prev_panel
 
     if as_of:
         # 各時点の業種コードを引き当てる。merge_asof は両側とも
@@ -806,12 +839,20 @@ def build_sector_turnover(
     )
     panel.index.name = "date"
 
-    suffix = "" if as_of else "_latestcode"
-    out = paths["interim"] / f"sector_turnover_{sector_col}{suffix}.parquet"
+    n_new = len(panel)
+    if prev_panel is not None:
+        # 新しい業種が現れたら列が増える。concat が NaN で埋める。
+        panel = pd.concat([prev_panel, panel])
+        panel = panel[~panel.index.duplicated(keep="last")].sort_index()
+        panel.index.name = "date"
+
+    out = out_path
     panel.to_parquet(out, compression="zstd")
     log_fetch(paths["meta"], {"dataset": "sector_turnover", "as_of": as_of,
+                              "append": append, "new_days": n_new,
                               "shape": list(panel.shape), "path": str(out)})
-    print(f"  -> {out}  {panel.shape[0]}日 × {panel.shape[1]}業種")
+    print(f"  -> {out}  {panel.shape[0]}日 × {panel.shape[1]}業種"
+          + (f"（うち今回 {n_new} 日）" if prev_panel is not None else ""))
     return panel
 
 
@@ -880,6 +921,8 @@ def main(argv=None) -> int:
     p5.add_argument("--sector", default="sector17")
     p5.add_argument("--latest-code", action="store_true",
                     help="as-of 結合せず最新の業種コードで集計する（暫定版）")
+    p5.add_argument("--append", action="store_true",
+                    help="既存パネルの最終日より後だけ足す（日次運用用）")
 
     p6 = sub.add_parser("csv", help="ブラウザに渡す CSV を書き出す")
     p6.add_argument("--root", required=True)
@@ -927,7 +970,8 @@ def main(argv=None) -> int:
         return 0
 
     if a.cmd == "panel":
-        build_sector_turnover(a.root, None, a.sector, as_of=not a.latest_code)
+        build_sector_turnover(a.root, None, a.sector,
+                              as_of=not a.latest_code, append=a.append)
         return 0
 
     if a.cmd == "csv":

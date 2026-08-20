@@ -110,10 +110,19 @@ python python/jquants_fetch.py month --root "$ROOT" --year 2026 --month 7
 
 ### フェーズ3：10年分
 
-Actions で回すなら「J-Quants データ取得」を Run workflow（mode = master →
-backfill）。**取得物は別の private リポジトリに押し込む** ── このリポジトリは
-public で、Actions の artifact もリリースも誰でもダウンロードできるため。
-必要な設定はワークフロー冒頭のコメントに書いてある。
+Actions で回すなら「J-Quants データ取得」を Run workflow。
+**mode = master を先に、そのあと mode = backfill（2016〜2026）。**
+
+取得物は GitHub に残さず、その場で **Google Drive** に上げて捨てる。
+このリポジトリは public で、artifact もリリースも誰でもダウンロードできる
+ため（仕様書 §10）。必要な設定はワークフロー冒頭のコメントにある。
+
+`backfill` は1年ずつ回して、終わるたびに Drive へ上げる。6時間で切れても、
+次回は取れているぶんを飛ばして続きから走る。
+
+**サービスアカウントは使えない。** 個人 Drive ではサービスアカウント自身が
+容量を持たず、共有フォルダに書こうとしても `storageQuotaExceeded` で落ちる。
+ご本人のアカウントの OAuth リフレッシュトークン（rclone）が要る。
 
 手元で回すなら:
 
@@ -142,6 +151,12 @@ python python/jquants_fetch.py csv   --root "$ROOT" --out panel.csv
 （仕様書 §4-2。§11-5 の宿題として残っていたもので、今回入れた）。
 `--latest-code` を付けると旧来の暫定版になるが、本番の結論に使わないこと。
 2つの答えが違うことは `test/fetch-check.py` で確かめてある。
+
+`--append` は既存パネルの最終日より後だけを足す。日次運用はこちらを使う
+（全期間を組み直すには10年ぶんの生データを降ろす必要があり、Drive との
+往復が毎日 350MB になる）。差分の結果が全部組み直したものと一致することは
+検査で押さえてある。ただし append はマスタの遡及訂正を反映しないので、
+訂正があったら append を外して組み直すこと。
 
 そのうえで `panel.csv` をブラウザに読ませ、「総連結度の推移を出す」を押す。
 
