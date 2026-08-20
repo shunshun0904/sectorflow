@@ -571,6 +571,24 @@ def _year_file(dirpath: Path, year: int) -> Path:
     return dirpath / f"year={year}" / f"{year}.parquet"
 
 
+def year_parts(dirpath: Path, year: int) -> list[Path]:
+    """その年を読むときに開くべきファイルを返す。
+
+    compact_year は月次ファイルを残したまま年次1本を作る。両方あるところへ
+    `*.parquet` を掛けると、同じ行を二度読むことになる。売買代金なら
+    ちょうど2倍。しかも当年は圧縮しないので1倍のままで、年の境目に
+    log(0.5) ≒ −0.69 の段差が全業種同時に立つ。対数階差を取る変数なので、
+    これは「全業種が一斉に半減した日」として VAR に入ってしまう。
+
+    年次1本があるならそれだけを読む。無ければ月次を全部読む。
+    """
+    ydir = dirpath / f"year={year}"
+    yf = _year_file(dirpath, year)
+    if yf.exists():
+        return [yf]
+    return sorted(ydir.glob(f"{year}-*.parquet"))
+
+
 def write_month(df: pd.DataFrame, dirpath: Path, year: int, month: int) -> Path:
     """月次ファイルとして書き出す（既存があればマージして重複排除）。
 
@@ -998,8 +1016,7 @@ def build_sector_turnover(
 
     frames = []
     for y in years:
-        ydir = paths["raw_quotes"] / f"year={y}"
-        for p in sorted(ydir.glob("*.parquet")):
+        for p in year_parts(paths["raw_quotes"], y):
             frames.append(pd.read_parquet(p, columns=[date_col, code_col, tv_col]))
     if not frames:
         raise FileNotFoundError(f"{years} に読めるファイルがありません。")
@@ -1173,7 +1190,10 @@ def main(argv=None) -> int:
             fetch_daily_quotes_range(a.root, f"{y}-01-01", f"{y}-12-31")
             if y < date.today().year:
                 try:
-                    compact_year(storage_paths(a.root)["raw_quotes"], y)
+                    # 月次は消す。年次1本に同じ行が入っているので、
+                    # 残しても容量が倍になるだけ（2017年で 54MB → 27MB）。
+                    compact_year(storage_paths(a.root)["raw_quotes"], y,
+                                 delete_months=True)
                 except FileNotFoundError:
                     pass
         return 0

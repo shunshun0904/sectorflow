@@ -93,6 +93,14 @@ try:
     ok("重複は後勝ちで潰れる", len(got) == 3, f"{len(got)} 行")
     ok("値が更新されている", got[J.COLUMNS["turnover"]].tolist() == [111.0, 222.0, 333.0])
 
+    # 年次1本と月次が両方あるとき、読むのは年次だけ。
+    # 両方読むと同じ行を二度数え、売買代金がちょうど2倍になる。
+    # しかも当年は圧縮しないので1倍のままで、年の境目に段差が立つ。
+    parts = J.year_parts(paths["raw_quotes"], 2026)
+    ok("年次がまだ無ければ月次を読む",
+       len(parts) == 1 and parts[0].name == "2026-07.parquet",
+       [q.name for q in parts])
+
     # 8月ぶんを足して年次コンパクション
     df3 = pd.DataFrame({
         J.COLUMNS["date"]: ["2026-08-03"],
@@ -102,6 +110,24 @@ try:
     J.write_month(df3, paths["raw_quotes"], 2026, 8)
     y = J.compact_year(paths["raw_quotes"], 2026)
     ok("年次1ファイルにまとまる", len(pd.read_parquet(y)) == 4, f"{len(pd.read_parquet(y))} 行")
+
+    parts = J.year_parts(paths["raw_quotes"], 2026)
+    ok("年次があればそれだけを読む",
+       len(parts) == 1 and parts[0].name == "2026.parquet",
+       [q.name for q in parts])
+    # 月次を残したまま全部読むと2倍になることを、実際に示しておく
+    naive = sorted((paths["raw_quotes"] / "year=2026").glob("*.parquet"))
+    dbl = pd.concat([pd.read_parquet(q) for q in naive], ignore_index=True)
+    one = pd.concat([pd.read_parquet(q) for q in parts], ignore_index=True)
+    ok("素朴に *.parquet を読むと2倍になる", len(dbl) == 2 * len(one),
+       f"{len(dbl)} 行 vs {len(one)} 行")
+
+    # delete_months=True なら月次が消えて、曖昧さが元から無くなる
+    J.write_month(df3, paths["raw_quotes"], 2026, 9)
+    J.compact_year(paths["raw_quotes"], 2026, delete_months=True)
+    left = sorted((paths["raw_quotes"] / "year=2026").glob("*.parquet"))
+    ok("delete_months=True なら年次1本だけ残る",
+       len(left) == 1 and left[0].name == "2026.parquet", [q.name for q in left])
 
     # 取得ログ
     J.log_fetch(paths["meta"], {"dataset": "test", "rows": 4})
