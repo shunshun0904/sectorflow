@@ -202,6 +202,66 @@ jobs:
           python python/jquants_fetch.py share-json --root "${ROOT}" \
             --out "${ROOT}/processed/share_sector17.json" --months 4
 
+      - name: playbench へ配る
+        # 画面（shunshun0904/playbench の share.html）が fetch で読む。
+        # 手元でダウンロードして手でアップする手間をなくすため、ここから直接置く。
+        #
+        # 配るのは業種別に集計した JSON だけ。絶対額（円）も銘柄コードも
+        # 銘柄名も入っておらず、17業種の構成比・広がり・集中度だけである。
+        # 生の売買代金は data/jquants/ に置いたままで、こちらは private のまま。
+        #
+        # GITHUB_TOKEN は自分のリポジトリにしか書けないので、別に要る。
+        #   Settings → Secrets and variables → Actions → New repository secret
+        #     名前  PLAYBENCH_TOKEN
+        #     中身  fine-grained PAT
+        #           Repository access: shunshun0904/playbench のみ
+        #           Permissions: Contents → Read and write
+        # 無ければ黙って飛ばす。取得そのものは止めない。
+        if: ${{ (inputs.mode || 'daily') != 'master' && (inputs.mode || 'daily') != 'extras' }}
+        env:
+          PLAYBENCH_TOKEN: ${{ secrets.PLAYBENCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          SRC="${ROOT}/processed/share_sector17.json"
+
+          if [ -z "${PLAYBENCH_TOKEN:-}" ]; then
+            echo "::notice::PLAYBENCH_TOKEN が無いので、playbench への配布は飛ばします。"
+            echo "::notice::画面は同梱データを更新しないまま動きます（古いものが出ます）。"
+            exit 0
+          fi
+          if [ ! -f "${SRC}" ]; then
+            echo "::warning::${SRC} がありません。配布を飛ばします。"
+            exit 0
+          fi
+
+          tmp="$(mktemp -d)"
+          git clone --depth 1 --quiet \
+            "https://x-access-token:${PLAYBENCH_TOKEN}@github.com/shunshun0904/playbench.git" \
+            "${tmp}/pb"
+          mkdir -p "${tmp}/pb/data"
+          cp "${SRC}" "${tmp}/pb/data/share_sector17.json"
+
+          cd "${tmp}/pb"
+          git config user.name  github-actions
+          git config user.email github-actions@github.com
+          git add data/share_sector17.json
+          if git diff --cached --quiet; then
+            echo "playbench 側に変更なし"
+            exit 0
+          fi
+          git commit -q -m "売買シェアの遷移データを更新（sectorflow より）"
+          for i in 1 2 3; do
+            if git push -q; then
+              echo "playbench へ配りました"
+              exit 0
+            fi
+            echo "  再試行 ${i}/3"
+            git pull --rebase --autostash -q || true
+            sleep $((i * 10))
+          done
+          echo "::error::playbench への push に失敗しました"
+          exit 1
+
       - name: 置いたものを push する
         run: |
           set -euo pipefail

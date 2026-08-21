@@ -98,24 +98,71 @@ async function feed(page, obj, name) {
     r.fulfill({ status: 200, contentType: 'application/javascript', body: '' }));
   const page = await ctx.newPage();
   const errors = [];
+  /* 同梱データが無い頁では fetch が 404 になる。画面側は捕まえていて
+     赤字も出さないが、ブラウザは必ずコンソールに resource エラーを残す。
+     これは想定どおりの結末なので数えない ── ただし「404 を全部無視」に
+     すると本物の取りこぼしまで見えなくなるので、どの URL が 404 だったかを
+     記録して、同梱データのぶんだけを外す。 */
+  const notFound = [];
+  page.on('response', r => { if (r.status() === 404) notFound.push(r.url()); });
   page.on('pageerror', e => errors.push(String(e)));
-  page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
+  page.on('console', m => {
+    if (m.type() !== 'error') return;
+    const t = m.text();
+    const isResource = /Failed to load resource/.test(t);
+    const onlyBundled = notFound.length > 0
+      && notFound.every(u => /share_sector17\.json$/.test(u));
+    if (isResource && onlyBundled) return;
+    errors.push('console: ' + t);
+  });
   await page.goto(URL, { waitUntil: 'networkidle' });
 
   /* ══════════════════════════════════════════════════════════════════ */
-  head('1. 読み込み前 ── データを持っていないこと');
+  head('0. 同梱データを自動で読むこと');
+
+  {
+    /* 頁と同じ場所に data/share_sector17.json があれば、選ばなくても出る。
+       無い頁（単体版など）では 404 になるが、そこで赤字を出さないこと。 */
+    const bundled = path.join(ROOT, 'data', 'share_sector17.json');
+    const has = fs.existsSync(bundled);
+    console.log('  （同梱データ: ' + (has ? bundled : 'なし') + '）');
+
+    if (has) {
+      const st0 = await page.locator('#sh-state').textContent();
+      ok('選ばなくても読み込まれる', /業種/.test(st0) && /営業日/.test(st0), st0.trim());
+      ok('表が組み上がっている', await page.locator('#sh-table tbody tr').count() > 0);
+      ok('期間の切り替えが出ている', await page.locator('#sh-tabs button').count() === 5);
+      /* 同梱データが本物かどうかまでは見ない。形だけ確かめる */
+      const n = await page.evaluate(() => {
+        const tr = document.querySelector('#sh-table tbody tr');
+        return tr ? tr.querySelectorAll('td.sh-band')[0].querySelectorAll('i').length : 0;
+      });
+      ok('色帯が引かれている', n > 0, n + 'コマ');
+    } else {
+      const st0 = await page.locator('#sh-state').textContent();
+      ok('同梱データが無くても赤字を出さない', !/読めません|失敗|エラー/.test(st0), st0.trim());
+      ok('読み込みの箱は出ている', await page.locator('#sh-load input[type=file]').count() === 1);
+    }
+    /* どちらの場合も、ファイルを選ぶ道は残っていること */
+    ok('ファイル選択は常に使える',
+      await page.locator('#sh-load input[type=file]').count() === 1);
+  }
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('1. 読み込み前 ── 頁自身は数字を埋め込んでいないこと');
 
   ok('計算の芯が載っている', await page.evaluate(() => typeof window.PBSHARE === 'object'));
   ok('読み込みの箱がある', await page.locator('#sh-load input[type=file]').count() === 1);
-  ok('状態は「未読込」', (await page.locator('#sh-state').textContent()).includes('未読込'));
-  ok('表はまだ空の断り書きだけ', await page.locator('#sh-table .blank').count() === 1);
-  ok('期間の切り替えはまだ出ない', await page.locator('#sh-tabs button').count() === 0);
 
+  /* 数字は別ファイルから来る。頁そのものに焼き込まない ── 焼き込むと
+     データを差し替えるたびに頁を組み直すことになる。 */
   const embedded = await page.evaluate(() => {
-    const txt = Array.from(document.scripts).map(s => s.textContent || '').join('');
+    const txt = Array.from(document.scripts)
+      .filter(s => !s.src)
+      .map(s => s.textContent || '').join('');
     return /\d{4}-\d{2}-\d{2}/.test(txt) || /\[\s*\d+\.\d+\s*,\s*\d+\.\d+\s*,/.test(txt);
   });
-  ok('頁に日付や数字の並びが埋め込まれていない', !embedded);
+  ok('頁のインライン script に日付や数字の並びが無い', !embedded);
 
   /* ══════════════════════════════════════════════════════════════════ */
   head('2. 壊れた JSON で黙らないこと');
