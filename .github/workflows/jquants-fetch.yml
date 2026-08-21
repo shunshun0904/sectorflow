@@ -239,7 +239,34 @@ jobs:
             "https://x-access-token:${PLAYBENCH_TOKEN}@github.com/shunshun0904/playbench.git" \
             "${tmp}/pb"
           mkdir -p "${tmp}/pb/data"
-          cp "${SRC}" "${tmp}/pb/data/share_sector17.json"
+          DST="${tmp}/pb/data/share_sector17.json"
+
+          # JSON の先頭には generated（作った時刻）が入っていて、これは毎回変わる。
+          # そのまま比べると中身が同じ日でも差が出て、祝日に空のまま回った日も
+          # playbench に commit が積まれ、Pages が建て直される。
+          # 時刻を除いて比べ、中身が同じなら置き換えない。
+          cat > "${tmp}/same.py" <<'PY'
+          import json, sys
+
+          def body(path):
+              with open(path, encoding="utf-8") as f:
+                  d = json.load(f)
+              d.pop("generated", None)
+              return json.dumps(d, sort_keys=True, ensure_ascii=False)
+
+          try:
+              same = body(sys.argv[1]) == body(sys.argv[2])
+          except Exception:
+              same = False        # 読めないなら「違う」に倒す。置き換える側が安全
+          sys.exit(0 if same else 1)
+          PY
+
+          if [ -f "${DST}" ] && python3 "${tmp}/same.py" "${SRC}" "${DST}"; then
+            echo "playbench 側に変更なし（中身は同じ。時刻だけの差は配らない）"
+            exit 0
+          fi
+
+          cp "${SRC}" "${DST}"
 
           cd "${tmp}/pb"
           git config user.name  github-actions
