@@ -283,6 +283,61 @@ async function feed(page, obj, name) {
   /* ══════════════════════════════════════════════════════════════════ */
   head('7. 見た目');
 
+  /* 期間を変えても表の幅が変わらないこと。以前はコマ幅を px で決めていて、
+     期間が延びるほど帯が伸び、4か月では表 1994px に対し器が 1024px で
+     横スクロールが要った。いまは残り幅を flex で等分するので、コマが
+     細くなるだけで幅は動かない。 */
+  {
+    await page.setViewportSize({ width: 1280, height: 1200 });
+    const seen2 = [];
+    for (const t of ['直近2週間', '直近1か月', '直近4か月']) {
+      await page.locator('#sh-tabs button', { hasText: t }).click();
+      await page.waitForTimeout(150);
+      seen2.push(await page.evaluate(() => {
+        const wrap = document.querySelector('#sh-table .grid__wrap');
+        const tbl = wrap.querySelector('table');
+        const tr = document.querySelector('#sh-table tbody tr');
+        const band = tr.querySelectorAll('td.sh-band')[0];
+        return {
+          table: Math.round(tbl.scrollWidth),
+          wrap: Math.round(wrap.clientWidth),
+          band: Math.round(band.getBoundingClientRect().width),
+          nameH: Math.round(tr.cells[0].getBoundingClientRect().height),
+          cells: band.querySelectorAll('i').length
+        };
+      }));
+    }
+    const widths = seen2.map(x => x.table);
+    ok('期間を変えても表の幅が変わらない',
+      Math.max(...widths) - Math.min(...widths) <= 2, widths.join(' / ') + ' px');
+    ok('どの期間でも横スクロールしない',
+      seen2.every(x => x.table <= x.wrap + 1),
+      seen2.map(x => x.table + '≦' + x.wrap).join(' / '));
+
+    const bands = seen2.map(x => x.band);
+    ok('帯の幅も期間で変わらない',
+      Math.max(...bands) - Math.min(...bands) <= 4, bands.join(' / ') + ' px');
+    ok('帯が潰れていない（見出しに幅を取られていない）',
+      Math.min(...bands) > 200, Math.min(...bands) + ' px');
+
+    /* コマ数が増えたぶんだけ細くなる ── 幅は同じなので当然そうなるが、
+       ここが崩れると「はみ出す」か「隙間が空く」のどちらかになる */
+    ok('期間が長いほどコマは細い',
+      seen2[0].cells < seen2[2].cells,
+      seen2.map(x => x.cells + 'コマ').join(' < '));
+
+    /* 業種名の折り返し。以前は4行になって高さ82pxだった */
+    const heights = seen2.map(x => x.nameH);
+    ok('業種名が1行に収まる', Math.max(...heights) < 45,
+      '高さ ' + heights.join(' / ') + ' px');
+    ok('いちばん長い業種名でも折り返さない', await page.evaluate(() => {
+      const rows = [...document.querySelectorAll('#sh-table tbody tr')];
+      const hs = rows.map(r => Math.round(r.cells[0].getBoundingClientRect().height));
+      return Math.max(...hs) - Math.min(...hs) <= 2;
+    }));
+  }
+
+
   for (const w of [1280, 720, 390]) {
     await page.setViewportSize({ width: w, height: 1000 });
     await page.waitForTimeout(150);
