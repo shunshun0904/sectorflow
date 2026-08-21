@@ -1513,8 +1513,9 @@ def export_share_json(root: str | Path, out: str | Path, months: int = 4,
         "sectors": [str(c) for c in cols],
         "labels": {str(c): SECTOR17_JA.get(str(c), str(c)) for c in cols},
         "dates": [d.strftime("%Y-%m-%d") for d in idx],
-        "ref": {str(c): [float(np.nanpercentile(ref_src[c], 5)),
-                         float(np.nanpercentile(ref_src[c], 95))] for c in cols},
+        # 色の下限・上限。桁を残しても色は変わらないので丸める
+        "ref": {str(c): [round(float(np.nanpercentile(ref_src[c], 5)), 3),
+                         round(float(np.nanpercentile(ref_src[c], 95)), 3)] for c in cols},
         "share": {str(c): col(share, c) for c in cols},
         "breadth": {str(c): col(b["breadth"], c) for c in cols},
         "effn": {str(c): col(b["effn"], c, 1.0, 1) for c in cols},
@@ -1522,7 +1523,8 @@ def export_share_json(root: str | Path, out: str | Path, months: int = 4,
     }
 
     out = Path(out).expanduser()
-    out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    out.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                   encoding="utf-8")
     size = out.stat().st_size / 1024
     print(f"  -> {out}  ({size:.0f} KB, {len(idx)}営業日 × {len(cols)}業種)")
     print(f"     {payload['dates'][0]} 〜 {payload['dates'][-1]}")

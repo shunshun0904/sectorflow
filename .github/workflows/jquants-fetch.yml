@@ -196,6 +196,12 @@ jobs:
           python python/jquants_fetch.py csv   --root "${ROOT}" \
             --out "${ROOT}/processed/panel_sector17.csv"
 
+          # 業種別 売買シェアの遷移（web/share.html が読む JSON）。
+          # 銘柄ごとの平常時を暦1年で取るので、1年ぶんの株価を読み直す。
+          # daily でも差分にはできない ── 平常時そのものが毎日動くため。
+          python python/jquants_fetch.py share-json --root "${ROOT}" \
+            --out "${ROOT}/processed/share_sector17.json" --months 4
+
       - name: 置いたものを push する
         run: |
           set -euo pipefail
