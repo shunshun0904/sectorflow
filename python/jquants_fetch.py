@@ -57,6 +57,7 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -905,6 +906,15 @@ def fetch_master_snapshots(
 # 497,031行）。いつの状態かは _asof が持っているので、Date は要らない。
 MASTER_DIFF_IGNORE = ("Date",)
 
+# TOPIX-17 の表示名。web/flow-engine.js の SECTOR17 と同じ並び。
+SECTOR17_JA = {
+    "1": "食品", "2": "エネルギー資源", "3": "建設・資材", "4": "素材・化学",
+    "5": "医薬品", "6": "自動車・輸送機", "7": "鉄鋼・非鉄", "8": "機械",
+    "9": "電機・精密", "10": "情報通信・サービスその他", "11": "電気・ガス",
+    "12": "運輸・物流", "13": "商社・卸売", "14": "小売", "15": "銀行",
+    "16": "金融（除く銀行）", "17": "不動産",
+}
+
 # 空売り比率の「金額」列（実測 2026-08-20）。すでに円なので換算は要らない。
 SHORT_RATIO_VALUE_COLS = ("SellExShortVa", "ShrtWithResVa", "ShrtNoResVa")
 
@@ -1344,6 +1354,183 @@ def export_extras_csv(root: str | Path, out: str | Path, kind: str) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# 業種別 売買シェアの遷移（記述のみ。推定も検定もしない）
+# ---------------------------------------------------------------------------
+
+# 銘柄ごとの「平常時」を測る窓。**暦日**で数える（営業日 250 におおよそ対応）。
+#
+# 行数（250本）で数えてはいけない。行数だと、毎日商いのある銘柄と薄商いの
+# 銘柄とで遡る暦の長さが変わり、**どこからデータを読み込んだかで結果が変わる**。
+# 実測でも、助走を 1.6倍から 2.5倍に伸ばしても差が縮まらなかった
+# （最大 0.065 → 0.069）。暦で数えれば、助走さえ足りていれば同じ答えになる。
+BREADTH_BASE_WIN = "365D"
+BREADTH_BASE_DAYS = 365          # 助走の計算に使う暦日数
+BREADTH_BASE_MIN = 60            # この本数に満たない銘柄は平常時を出さない
+# 業種内の銘柄がこれ未満の日は、中央値が当てにならないので落とす
+BREADTH_MIN_STOCKS = 10
+
+
+def _stock_daily_with_sector(root: str | Path, since: pd.Timestamp) -> pd.DataFrame:
+    """銘柄×日の売買代金に、その時点の業種を当てて返す。
+
+    since より前も読む。銘柄ごとの平常時を測るのに BREADTH_BASE_WIN 本
+    ぶんの助走が要るため、呼ぶ側が余裕を持った since を渡すこと。
+    """
+    paths = storage_paths(root)
+    date_col, code_col = COLUMNS["date"], COLUMNS["code"]
+    tv_col, sec_col = COLUMNS["turnover"], COLUMNS["sector17"]
+
+    years = sorted(int(d.name.split("=")[1]) for d in paths["raw_quotes"].glob("year=*"))
+    years = [y for y in years if y >= since.year]
+    if not years:
+        raise FileNotFoundError("株価データがありません。先に bulk を回してください。")
+
+    frames = []
+    for y in years:
+        for f in year_parts(paths["raw_quotes"], y):
+            d = pd.read_parquet(f, columns=[date_col, code_col, tv_col])
+            d = d[d[tv_col] > 0]
+            d[date_col] = pd.to_datetime(d[date_col].astype(str)).astype("datetime64[ns]")
+            d = d[d[date_col] >= since]
+            if len(d):
+                d[code_col] = d[code_col].astype(str)
+                frames.append(d)
+    if not frames:
+        raise FileNotFoundError(f"{since:%Y-%m-%d} 以降のデータがありません。")
+    q = pd.concat(frames, ignore_index=True).drop_duplicates([date_col, code_col])
+
+    master = pd.read_parquet(paths["raw_master"] / "master_changelog.parquet")
+    m = master[[code_col, sec_col, "_asof"]].copy()
+    # merge_asof は両側の時刻の刻みが揃っていないと落ちる。ns に寄せる。
+    m[date_col] = pd.to_datetime(m["_asof"]).astype("datetime64[ns]")
+    m[code_col] = m[code_col].astype(str)
+    m = m.dropna(subset=[date_col]).sort_values(date_col)
+
+    q = q.sort_values(date_col)
+    q = pd.merge_asof(q, m[[code_col, sec_col, date_col]],
+                      on=date_col, by=code_col, direction="backward")
+    q = q.dropna(subset=[sec_col])
+    q[sec_col] = q[sec_col].astype(str)
+    q = q[~q[sec_col].isin(NON_SECTOR_CODES)]
+    return q
+
+
+def build_breadth_panel(root: str | Path, since: pd.Timestamp) -> dict[str, pd.DataFrame]:
+    """業種ごとの「広がり」と集中度を日次で作る。
+
+    シェア（売買代金の構成比）は、その業種にいくら集まったかを測る。
+    ただし1銘柄が業種の半分を占めることがあるので、それだけでは
+    「業種のローテーション」なのか「特定銘柄の話」なのか区別できない。
+    実測では 2026-07 の電機・精密で、キオクシア1社が業種の 52.6%、
+    市場全体の 26.4% を占めていた。
+
+    そこで、値ウェイトでない指標を並べて置く。
+
+      広がり  銘柄ごとに「自分の平常時の何倍か」を出し、その業種内の
+              中央値を市場全体の中央値で割る。1.00 なら市場の典型銘柄と
+              同じ活発さ。中央値なので、1銘柄がいくら大きくても動かない。
+      実効銘柄数  HHI の逆数。その業種の売買代金が実質何社ぶんか。
+      上位1社     いちばん大きい銘柄の業種内シェア。
+
+    平常時は直近 BREADTH_BASE_WIN 営業日の対数平均（＝幾何平均）で取る。
+    中央値のほうが頑健だが、rolling median は銘柄数×日数だと重い。
+    対数を取ってしまえば裾は十分に抑えられる。
+    """
+    date_col, code_col = COLUMNS["date"], COLUMNS["code"]
+    tv_col, sec_col = COLUMNS["turnover"], COLUMNS["sector17"]
+
+    q = _stock_daily_with_sector(root, since)
+    q["_lv"] = np.log(q[tv_col])
+    # 暦の窓で平常時を取る。日付を index に置かないと時間窓が使えない。
+    q = q.sort_values([code_col, date_col]).set_index(date_col)
+    q["_base"] = q.groupby(code_col)["_lv"].transform(
+        lambda s: s.rolling(BREADTH_BASE_WIN, min_periods=BREADTH_BASE_MIN).mean())
+    q = q.reset_index()
+    q = q.dropna(subset=["_base"])
+    q["_ratio"] = np.exp(q["_lv"] - q["_base"])
+
+    sec = q.groupby([date_col, sec_col])["_ratio"].median().unstack(sec_col)
+    cnt = q.groupby([date_col, sec_col])[code_col].nunique().unstack(sec_col)
+    mkt = q.groupby(date_col)["_ratio"].median()
+    breadth = sec.div(mkt, axis=0).where(cnt >= BREADTH_MIN_STOCKS)
+
+    g = q.groupby([date_col, sec_col])[tv_col]
+    effn = g.apply(lambda v: 1.0 / ((v / v.sum()) ** 2).sum()).unstack(sec_col)
+    top1 = g.apply(lambda v: v.max() / v.sum()).unstack(sec_col)
+
+    for df in (breadth, effn, top1, cnt):
+        df.index.name = "date"
+    return {"breadth": breadth, "effn": effn, "top1": top1, "stocks": cnt}
+
+
+def export_share_json(root: str | Path, out: str | Path, months: int = 4,
+                      ref_years: int = 3) -> Path:
+    """画面（web/share.html）が読む JSON を書き出す。
+
+    months  表示する期間。画面側はこの中から4か月〜2週間を切り出す。
+    ref_years  色の基準に使う期間。表示期間ではなくこちらで固定するので、
+               画面で期間を切り替えても色の意味が変わらない。
+
+    ここで書き出したファイルは J-Quants のデータから作ったものなので、
+    公開リポジトリには置かない。画面側もこのファイルを同梱せず、
+    閲覧者が手元のものを読み込む作り にしてある（web/share.html）。
+    """
+    paths = storage_paths(root)
+    src = paths["interim"] / "sector_turnover_sector17.parquet"
+    if not src.exists():
+        raise FileNotFoundError(f"{src} がありません。先に panel を作ってください。")
+
+    share = pd.read_parquet(src)
+    share.index = pd.to_datetime(share.index)
+    share = share.div(share.sum(axis=1), axis=0) * 100
+    last = share.index.max()
+
+    # 表示ぶん＋平常時の助走。DateOffset どうしは足せないので順に引く。
+    # 平常時は暦の窓なので、その日数＋余裕だけあれば足りる。これ以上
+    # 読み込んでも答えは変わらない（test/fetch-check.py で固定してある）。
+    since = (last - pd.DateOffset(months=months)
+             - pd.Timedelta(days=BREADTH_BASE_DAYS + 30))
+    b = build_breadth_panel(root, since)
+
+    idx = share.index.intersection(b["breadth"].index)
+    idx = idx[idx >= last - pd.DateOffset(months=months)]
+    if not len(idx):
+        raise ValueError("表示できる日がありません。months を減らすか、データを増やしてください。")
+
+    cols = [c for c in share.columns if c in b["breadth"].columns]
+    ref_from = last - pd.DateOffset(years=ref_years)
+    ref_src = share.loc[share.index >= ref_from]
+
+    def col(df, c, scale=1.0, nd=3):
+        out = []
+        for d in idx:
+            v = df.loc[d, c] if (d in df.index and c in df.columns) else float("nan")
+            out.append(None if pd.isna(v) else round(float(v) * scale, nd))
+        return out
+
+    payload = {
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "sectors": [str(c) for c in cols],
+        "labels": {str(c): SECTOR17_JA.get(str(c), str(c)) for c in cols},
+        "dates": [d.strftime("%Y-%m-%d") for d in idx],
+        "ref": {str(c): [float(np.nanpercentile(ref_src[c], 5)),
+                         float(np.nanpercentile(ref_src[c], 95))] for c in cols},
+        "share": {str(c): col(share, c) for c in cols},
+        "breadth": {str(c): col(b["breadth"], c) for c in cols},
+        "effn": {str(c): col(b["effn"], c, 1.0, 1) for c in cols},
+        "top1": {str(c): col(b["top1"], c, 100.0, 1) for c in cols},
+    }
+
+    out = Path(out).expanduser()
+    out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    size = out.stat().st_size / 1024
+    print(f"  -> {out}  ({size:.0f} KB, {len(idx)}営業日 × {len(cols)}業種)")
+    print(f"     {payload['dates'][0]} 〜 {payload['dates'][-1]}")
+    print("     画面側の「データを選ぶ」に、このファイルを渡してください。")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1394,6 +1581,15 @@ def main(argv=None) -> int:
     p5b.add_argument("--root", required=True)
     p5b.add_argument("--keep-other", action="store_true",
                      help="業種 99「その他」も1業種として残す（既定は落とす）")
+
+    p5c = sub.add_parser("share-json",
+                         help="業種別 売買シェアの遷移（web/share.html が読む JSON）")
+    p5c.add_argument("--root", required=True)
+    p5c.add_argument("--out", required=True)
+    p5c.add_argument("--months", type=int, default=4,
+                     help="書き出す期間。画面はこの中から切り出す（既定 4）")
+    p5c.add_argument("--ref-years", type=int, default=3,
+                     help="色の基準に使う期間（既定 3年）")
 
     p6 = sub.add_parser("csv", help="ブラウザに渡す CSV を書き出す")
     p6.add_argument("--root", required=True)
@@ -1457,6 +1653,10 @@ def main(argv=None) -> int:
         build_short_ratio_panel(a.root, keep_other=a.keep_other)
         print("=== 信用残高（株数 × 終値 → 金額）===")
         build_margin_value_panel(a.root, keep_other=a.keep_other)
+        return 0
+
+    if a.cmd == "share-json":
+        export_share_json(a.root, a.out, months=a.months, ref_years=a.ref_years)
         return 0
 
     if a.cmd == "csv":

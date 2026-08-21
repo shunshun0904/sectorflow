@@ -557,6 +557,72 @@ with tempfile.TemporaryDirectory() as td:
         ok("知らない kind は断る", True)
 
 # ═══════════════════════════════════════════════════════════════════════
+head("7. 売買シェアの遷移（広がりと集中度）")
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    paths = J.storage_paths(root)
+
+    # 業種1には BREADTH_MIN_STOCKS 以上、業種2にはそれ未満を置く。
+    # 少ないほうは広がりを出さない、という規則をここで踏む。
+    big = [f"1{i:03d}" for i in range(12)]
+    small = ["2001", "2002"]
+    pd.DataFrame({
+        "Code": big + small,
+        "S17":  ["1"] * len(big) + ["2"] * len(small),
+        "S33":  ["0050"] * len(big) + ["1050"] * len(small),
+        "_asof": ["2024-01-01"] * (len(big) + len(small)),
+    }).to_parquet(paths["raw_master"] / "master_changelog.parquet")
+
+    # 2年ぶんの平日。big[0] だけ最後の日に売買代金を10倍にする
+    days = pd.bdate_range("2024-06-03", "2026-06-30")
+    rows = []
+    for d in days:
+        for code in big + small:
+            v = 1e9
+            if code == big[0] and d == days[-1]:
+                v = 1e10
+            rows.append({"Date": d.strftime("%Y-%m-%d"), "Code": code, "Va": v})
+    q = pd.DataFrame(rows)
+    for y, g in q.groupby(pd.to_datetime(q["Date"]).dt.year):
+        (paths["raw_quotes"] / f"year={y}").mkdir(parents=True, exist_ok=True)
+        g.to_parquet(paths["raw_quotes"] / f"year={y}" / f"{y}.parquet")
+
+    b = J.build_breadth_panel(root, pd.Timestamp("2024-06-03"))
+    last = b["breadth"].index.max()
+
+    # 12銘柄のうち1つだけ跳ねても、中央値は動かない
+    ok("1銘柄が跳ねても広がりは動かない（中央値なので）",
+       abs(b["breadth"].loc[last, "1"] - 1.0) < 0.05,
+       f"{b['breadth'].loc[last, '1']:.3f}")
+
+    # 集中度のほうは動く。均等なら実効12社、1社が10倍なら下がる
+    en_before = b["effn"].iloc[-2]["1"]
+    en_after = b["effn"].loc[last, "1"]
+    ok("均等なら実効銘柄数は銘柄数と一致", abs(en_before - 12.0) < 1e-6, f"{en_before:.3f}")
+    ok("1銘柄が跳ねると実効銘柄数が下がる", en_after < 8.0, f"{en_before:.2f} → {en_after:.2f}")
+    ok("上位1社シェアも上がる", b["top1"].loc[last, "1"] > 0.4,
+       f"{b['top1'].iloc[-2]['1']*100:.0f}% → {b['top1'].loc[last, '1']*100:.0f}%")
+
+    # 銘柄が少ない業種は落とす（業種2は1銘柄）
+    ok("銘柄が少なすぎる業種は広がりを出さない",
+       pd.isna(b["breadth"].loc[last, "2"]) if "2" in b["breadth"].columns else True)
+
+    # 助走を変えても、同じ日の答えが変わらないこと。
+    # 平常時を「行数」で数えていたときは、薄商いの銘柄だけ窓が短くなって
+    # 読み込み開始日で答えが動いた。暦の窓にしてそれを止めてある。
+    b2 = J.build_breadth_panel(root, pd.Timestamp("2024-09-01"))
+    idx = b["breadth"].index.intersection(b2["breadth"].index)
+    idx = idx[idx >= pd.Timestamp("2025-11-01")]
+    d = (b["breadth"].loc[idx] - b2["breadth"].loc[idx]).abs().to_numpy()
+    d = d[~pd.isna(d)]
+    ok("助走の長さを変えても答えが変わらない", len(d) and d.max() < 1e-9,
+       f"最大差 {d.max():.2e}（{len(d)}点）")
+
+    ok("平常時の窓は暦で数えている", isinstance(J.BREADTH_BASE_WIN, str),
+       f"BREADTH_BASE_WIN = {J.BREADTH_BASE_WIN!r}")
+
+# ═══════════════════════════════════════════════════════════════════════
 print("\n" + "═" * 62)
 if BAD:
     print(f"❌ {BAD} 件が通らなかった")

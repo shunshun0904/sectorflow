@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>業種別 売買シェアの遷移</title>
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+
+<!-- 単体版。playbench の share.html と同じ share-core.js / share-app.js /
+     share.css を読む。違いはこの器だけ。 -->
+<style>
+:root {
+  --paper: #000; --sheet: #0e0e0e; --ink: #f2f2f2; --ink-mid: #b5b5b5;
+  --ink-mute: #8c8c8c; --rule: #303030; --rule-soft: #1d1d1d;
+  --vermilion: #e8815f; --vermilion-dim: rgba(232,129,95,.16); --indigo: #82b4da;
+  --serif: "Hiragino Mincho ProN", "Yu Mincho", YuMincho, "Noto Serif JP", serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Noto Sans Mono", monospace;
+  --measure: 36rem; --sheet-w: 64rem;
+  --s1: .35rem; --s2: .7rem; --s3: 1.1rem; --s4: 1.7rem; --s5: 2.6rem; --s6: 4rem;
+}
+:root[data-theme="light"] {
+  --paper: #fff; --sheet: #fafafa; --ink: #141414; --ink-mid: #4a4a4a;
+  --ink-mute: #767676; --rule: #d6d6d6; --rule-soft: #e8e8e8;
+  --vermilion: #b03a24; --vermilion-dim: rgba(176,58,36,.13); --indigo: #2b4c6f;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--paper); }
+body {
+  margin: 0; color: var(--ink); background: var(--paper);
+  font-family: var(--serif); font-size: 16px; line-height: 1.85;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--vermilion); outline-offset: 3px; }
+.sheet { width: min(100% - 2.5rem, var(--sheet-w)); margin-inline: auto; }
+.band {
+  display: flex; align-items: baseline; gap: var(--s3);
+  border-bottom: 1px solid var(--rule); padding-bottom: var(--s2);
+  margin-block: var(--s5) var(--s3);
+}
+.band__t { font-size: 1.15rem; font-weight: normal; margin: 0; }
+.band__n { flex: 1; }
+.tag {
+  font-family: var(--mono); font-size: .68rem; letter-spacing: .16em;
+  text-transform: uppercase; color: var(--ink-mute);
+}
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.lead { max-width: var(--measure); font-size: 1.02rem; }
+p { max-width: var(--measure); }
+.blank { color: var(--ink-mute); font-size: .9rem; font-style: italic; }
+.btn {
+  display: inline-flex; align-items: center; gap: .4rem;
+  font-family: var(--mono); font-size: .76rem; letter-spacing: .08em;
+  color: var(--ink); background: none; border: 1px solid var(--rule);
+  padding: .4rem .9rem; cursor: pointer;
+}
+.btn:hover { border-color: var(--ink-mid); }
+.btn:disabled { opacity: .45; cursor: default; }
+.grid { border-collapse: collapse; width: 100%; }
+.grid th, .grid td {
+  border-bottom: 1px solid var(--rule-soft); padding: .35rem .5rem;
+  text-align: left; font-weight: normal; vertical-align: baseline;
+}
+.grid th { color: var(--ink-mute); font-family: var(--mono); font-size: .68rem; letter-spacing: .08em; }
+.grid__wrap { overflow-x: auto; }
+.grid__n { color: var(--ink); }
+.grid__by { color: var(--ink-mute); }
+.grid__foot { color: var(--ink-mute); font-size: .8rem; max-width: var(--measure); }
+.colophon { border-top: 1px solid var(--rule); margin-top: var(--s6); padding-block: var(--s4) var(--s6); }
+.colophon p { color: var(--ink-mute); font-size: .84rem; }
+.ctl {
+  font-family: var(--mono); font-size: .72rem; color: var(--ink-mid);
+  background: none; border: 1px solid var(--rule); padding: .25rem .6rem; cursor: pointer;
+}
+</style>
+<link rel="stylesheet" href="share.css">
+</head>
+<body>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">業種別 売買シェアの遷移</h2><span class="band__n"></span></div>
+  <p class="lead">
+    日本株の売買代金を TOPIX-17 の業種で足し、その日の構成比にしたものです。
+    推定も検定もしていません。測った値をそのまま並べています。
+  </p>
+  <p>
+    シェアだけでは、業種にお金が集まったのか、その中の1銘柄に集まったのかが分かりません。
+    実測では、ある月の電機・精密で1社が業種の半分、市場全体の4分の1を占めていました。
+    そこで「広がり」を並べています ── その業種の典型的な銘柄が、市場の典型的な銘柄と比べて
+    どれだけ活発かを、業種内の中央値で測ったものです。1銘柄がいくら大きくても動きません。
+  </p>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">データを読み込む</h2><span class="band__n"></span></div>
+  <div id="sh-load"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">遷移</h2><span class="band__n"></span></div>
+  <div id="sh-tabs" class="sh-tabs"></div>
+  <p id="sh-range" class="sh-range"></p>
+  <div id="sh-table"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">この図が言っていないこと</h2><span class="band__n"></span></div>
+  <p>
+    <b>どちらへ資金が動いたかは言えません。</b>ここにあるのは各業種の構成比とその推移だけで、
+    業種から業種への移動を推定したものではありません。向きを推定する試みは別の頁にありますが、
+    そちらは有意な矢印が1本も残らないという結果になっています。
+  </p>
+  <p>
+    <b>買われたとは限りません。</b>売買代金は売りと買いの両方を含みます。
+    シェアが上がったのは「売買が集まった」であって「買われた」ではありません。
+  </p>
+  <p>
+    <b>広がりが高いことは、値上がりを意味しません。</b>測っているのは売買の活発さだけで、
+    価格には触れていません。
+  </p>
+</section>
+
+<footer class="sheet colophon">
+  <p>
+    売買代金は J-Quants API から取得したもの。業種は各時点の TOPIX-17 区分を
+    銘柄ごとに当てています（後から業種が変わった銘柄も、その時点の区分で集計）。
+    この頁は市場データを持ちません。読み込んだファイルは、あなたのブラウザから外に出ません。
+    投資助言ではありません。
+  </p>
+</footer>
+
+<script src="share-core.js"></script>
+<script src="share-app.js"></script>
+</body>
+</html>
