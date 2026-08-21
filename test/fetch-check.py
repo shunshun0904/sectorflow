@@ -455,6 +455,108 @@ ok("ソースにキーらしき文字列が埋まっていない",
    "xse3d" not in src and "Algorithm" not in src)
 
 # ═══════════════════════════════════════════════════════════════════════
+head("6. フェーズ6の金額換算（空売り比率・信用残高）")
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    paths = J.storage_paths(root)
+
+    # --- マスタ。S33 と S17 の対応と、業種の as-of 変更を1件入れておく ---
+    master = pd.DataFrame({
+        "Code": ["1111", "2222", "3333", "1111"],
+        "S17":  ["1",    "2",    "99",   "3"],
+        "S33":  ["0050", "1050", "9999", "3100"],
+        "_asof": ["2020-01-01", "2020-01-01", "2020-01-01", "2020-06-01"],
+    })
+    master.to_parquet(paths["raw_master"] / "master_changelog.parquet")
+
+    m = J.s33_to_s17(master)
+    ok("S33 → S17 の対応をマスタから引ける", m["0050"] == "1" and m["1050"] == "2")
+    ok("「その他」の S33 は対応表に入れない", "9999" not in m)
+
+    # 1つの S33 が2つの S17 に割れていたら、対応表の前提が崩れている
+    bad = pd.concat([master, pd.DataFrame({
+        "Code": ["4444"], "S17": ["5"], "S33": ["0050"], "_asof": ["2021-01-01"]})])
+    try:
+        J.s33_to_s17(bad)
+        ok("S33 が複数の S17 に割れたら止まる", False)
+    except ValueError as e:
+        ok("S33 が複数の S17 に割れたら止まる", "0050" in str(e))
+
+    # --- 株価。終値を掛けて金額にする ---
+    (paths["raw_quotes"] / "year=2020").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "Date": ["2020-03-06", "2020-03-06", "2020-03-06"],
+        "Code": ["1111", "2222", "3333"],
+        "C":    [100.0,   200.0,   50.0],
+        "Va":   [1e9,     2e9,     3e9],
+    }).to_parquet(paths["raw_quotes"] / "year=2020" / "2020.parquet")
+
+    # --- 信用残高。株数で入っている ---
+    (paths["raw_margin"] / "year=2020").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "Date":    ["2020-03-06", "2020-03-06", "2020-03-06"],
+        "Code":    ["1111", "2222", "3333"],
+        "LongVol": [1000.0, 2000.0, 4000.0],
+        "ShrtVol": [10.0,   20.0,   40.0],
+    }).to_parquet(paths["raw_margin"] / "year=2020" / "2020.parquet")
+
+    mv = J.build_margin_value_panel(root)
+    # 1111 は 2020-03-06 時点では S17=1（付け替えは 2020-06-01 から）
+    ok("株数 × 終値 が金額になる（1000株 × 100円 = 10万円）",
+       abs(mv[("LongVolVal", "1")].iloc[0] - 100_000.0) < 1e-6,
+       f"{mv[('LongVolVal','1')].iloc[0]:,.0f} 円")
+    ok("別の業種も金額になる（2000株 × 200円 = 40万円）",
+       abs(mv[("LongVolVal", "2")].iloc[0] - 400_000.0) < 1e-6)
+    ok("売残も金額になる（10株 × 100円 = 1000円）",
+       abs(mv[("ShrtVolVal", "1")].iloc[0] - 1_000.0) < 1e-6)
+    ok("「その他」(99) は落ちる",
+       "99" not in set(c[1] for c in mv.columns))
+
+    # 終値が無い銘柄は落とす。黙って0円にしない
+    pd.DataFrame({
+        "Date": ["2020-03-13"], "Code": ["9999"], "LongVol": [500.0], "ShrtVol": [5.0],
+    }).to_parquet(paths["raw_margin"] / "year=2020" / "2020-13.parquet")
+    mv2 = J.build_margin_value_panel(root)
+    ok("終値の無い銘柄は金額に直さず落とす（0円にしない）",
+       "2020-03-13" not in [str(d.date()) for d in mv2.index])
+
+    # --- 空売り比率。もともと金額なので換算しない ---
+    (paths["raw_short"] / "year=2020").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "Date": ["2020-03-06", "2020-03-06"],
+        "S33":  ["0050", "1050"],
+        "SellExShortVa":  [6e8, 5e8],
+        "ShrtWithResVa":  [3e8, 4e8],
+        "ShrtNoResVa":    [1e8, 1e8],
+    }).to_parquet(paths["raw_short"] / "year=2020" / "2020.parquet")
+
+    sr = J.build_short_ratio_panel(root)
+    ok("空売り比率は S33 から S17 に畳まれる",
+       set(c[1] for c in sr.columns) == {"1", "2"})
+    ok("金額はそのまま（換算しない）",
+       abs(sr[("SellExShortVa", "1")].iloc[0] - 6e8) < 1e-3)
+
+    # --- CSV 書き出し。ブラウザ側の parseCsv が読める形か ---
+    out = root / "margin.csv"
+    J.export_extras_csv(root, out, "margin_long")
+    txt = out.read_text(encoding="utf-8")
+    ok("信用買残 CSV の1列目は date", txt.split("\n")[0].startswith("date,"))
+
+    out2 = root / "short.csv"
+    J.export_extras_csv(root, out2, "short_ratio")
+    first = out2.read_text(encoding="utf-8").split("\n")[1].split(",")
+    # (3e8 + 1e8) / (6e8 + 3e8 + 1e8) = 0.4
+    ok("空売り比率は (規制あり+規制なし)/総売り金額",
+       abs(float(first[1]) - 0.4) < 1e-9, f"{float(first[1]):.4f}")
+
+    try:
+        J.export_extras_csv(root, root / "x.csv", "でたらめ")
+        ok("知らない kind は断る", False)
+    except ValueError:
+        ok("知らない kind は断る", True)
+
+# ═══════════════════════════════════════════════════════════════════════
 print("\n" + "═" * 62)
 if BAD:
     print(f"❌ {BAD} 件が通らなかった")

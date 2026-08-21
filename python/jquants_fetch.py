@@ -905,6 +905,13 @@ def fetch_master_snapshots(
 # 497,031行）。いつの状態かは _asof が持っているので、Date は要らない。
 MASTER_DIFF_IGNORE = ("Date",)
 
+# 空売り比率の「金額」列（実測 2026-08-20）。すでに円なので換算は要らない。
+SHORT_RATIO_VALUE_COLS = ("SellExShortVa", "ShrtWithResVa", "ShrtNoResVa")
+
+# 信用残高の「株数」列（実測 2026-08-20）。終値を掛けて円に直す。
+MARGIN_VOLUME_COLS = ("ShrtVol", "LongVol", "ShrtNegVol", "LongNegVol",
+                      "ShrtStdVol", "LongStdVol")
+
 
 def _any_col_changed(merged: pd.DataFrame, cols: list[str], key: str):
     """マージ済みフレームで、いずれかの列が前回と変わっているかを判定する。"""
@@ -1087,6 +1094,183 @@ def build_sector_turnover(
     return panel
 
 
+def s33_to_s17(master: pd.DataFrame) -> dict[str, str]:
+    """S33 → S17 の対応表をマスタから作る。
+
+    表を手で書き写さない。マスタは銘柄ごとに S17 と S33 の両方を持って
+    いるので、そこから引けば実データと必ず一致する。実測では 34 の S33 が
+    18 の S17 に落ち、1つの S33 が複数の S17 にまたがることは無かった。
+    またがるものが出たら、その時点で対応表の前提が崩れているので落とす。
+    """
+    s17c, s33c = COLUMNS["sector17"], COLUMNS["sector33"]
+    sub = master[[s17c, s33c]].dropna()
+    # 落とすのは S17 の側で判定する。NON_SECTOR_CODES は S17 の語彙
+    # （99 = その他）で書かれていて、S33 の番号体系とは別物だから。
+    # 実データでは S17=99 に対応する S33 は 9999 で、これを S33 側の
+    # 判定に掛けても引っかからない。
+    sub = sub[~sub[s17c].astype(str).str.strip().isin(NON_SECTOR_CODES)]
+    multi = sub.groupby(s33c)[s17c].nunique()
+    bad = multi[multi > 1]
+    if len(bad):
+        raise ValueError(
+            f"S33 {list(bad.index)} が複数の S17 に対応しています。"
+            "1対1を前提にした集計はできません。")
+    return (sub.drop_duplicates(s33c)
+            .set_index(s33c)[s17c].astype(str).to_dict())
+
+
+def build_short_ratio_panel(root: str | Path, keep_other: bool = False) -> pd.DataFrame:
+    """業種別空売り比率を S17 に畳んだパネル（interim/ に保存）。
+
+    このデータは最初から金額（列名の末尾が Va）なので、換算は要らない。
+    ただし単位が S33 なので、S17 に落としてから足す。
+
+    返すのは「金額」3種を業種ごとに合計した long 形式ではなく、
+    列を (業種, 指標) の MultiIndex にした wide 形式。
+    """
+    paths = storage_paths(root)
+    src = paths["raw_short"]
+    if not src.exists():
+        raise FileNotFoundError("short_ratio がありません。先に extras を回してください。")
+
+    master = pd.read_parquet(paths["raw_master"] / "master_changelog.parquet")
+    mapping = s33_to_s17(master)
+
+    frames = [pd.read_parquet(f)
+              for y in sorted(int(d.name.split("=")[1]) for d in src.glob("year=*"))
+              for f in year_parts(src, y)]
+    df = pd.concat(frames, ignore_index=True)
+    df["_d"] = pd.to_datetime(df[COLUMNS["date"]].astype(str))
+
+    s33c = COLUMNS["sector33"]
+    df["_sector"] = df[s33c].astype(str).str.strip().map(mapping)
+    n_lost = df["_sector"].isna().sum()
+    if n_lost:
+        print(f"  ⚠ {n_lost} 行は S33 を S17 に落とせません"
+              f"（{sorted(df.loc[df['_sector'].isna(), s33c].unique())[:5]}）。")
+    df = df.dropna(subset=["_sector"])
+
+    if not keep_other:
+        drop = df["_sector"].astype(str).str.strip().isin(NON_SECTOR_CODES)
+        if drop.any():
+            print(f"  「その他」を落とします: {drop.sum()} 行")
+            df = df[~drop]
+
+    value_cols = [c for c in SHORT_RATIO_VALUE_COLS if c in df.columns]
+    if not value_cols:
+        raise KeyError(
+            f"金額の列が見つかりません。あるのは {list(df.columns)}。"
+            "SHORT_RATIO_VALUE_COLS を実レスポンスに合わせてください。")
+
+    panel = (df.groupby(["_d", "_sector"])[value_cols].sum()
+             .unstack("_sector").sort_index())
+    panel.index.name = "date"
+
+    out = paths["interim"] / "sector_short_ratio_sector17.parquet"
+    panel.to_parquet(out, compression="zstd")
+    log_fetch(paths["meta"], {"dataset": "sector_short_ratio",
+                              "shape": list(panel.shape), "path": str(out)})
+    print(f"  -> {out}  {panel.shape[0]}日 × {len(value_cols)}指標 × "
+          f"{panel.shape[1] // len(value_cols)}業種")
+    return panel
+
+
+def build_margin_value_panel(root: str | Path, keep_other: bool = False) -> pd.DataFrame:
+    """業種別信用取引残高を「金額」に直したパネル（interim/ に保存）。
+
+    信用残高が持っているのは **株数** で、売買代金パネルは金額なので
+    そのままでは並べられない。各時点の終値を掛けて金額に直す。
+
+    掛けるのは生の終値 C であって調整後終値 AdjC ではない。信用残高の
+    株数は未調整（分割の前後で実測 2倍・4倍に飛ぶことを確認した）で、
+    生の終値も未調整なので、この2つを掛けるとその時点の実際の円になる。
+    片方だけ調整済みのものを掛けると、分割のたびに残高が跳ねる。
+
+    残高の日付は金曜が基本だが、金曜が休みの週は木曜・水曜にずれる
+    （実測で木曜 57,166 行・水曜 12,128 行）。終値は日付をそのまま
+    突き合わせる。
+    """
+    paths = storage_paths(root)
+    src = paths["raw_margin"]
+    if not src.exists():
+        raise FileNotFoundError("margin_weekly がありません。先に extras を回してください。")
+
+    date_col, code_col = COLUMNS["date"], COLUMNS["code"]
+    close_col, sec_col = COLUMNS["close"], COLUMNS["sector17"]
+
+    years = sorted(int(d.name.split("=")[1]) for d in src.glob("year=*"))
+    mg = pd.concat([pd.read_parquet(f) for y in years for f in year_parts(src, y)],
+                   ignore_index=True)
+    mg["_d"] = pd.to_datetime(mg[date_col].astype(str))
+    mg[code_col] = mg[code_col].astype(str)
+
+    # 終値。残高のある年だけ読めばよい
+    qframes = []
+    for y in years:
+        for f in year_parts(paths["raw_quotes"], y):
+            qframes.append(pd.read_parquet(f, columns=[date_col, code_col, close_col]))
+    if not qframes:
+        raise FileNotFoundError("株価データがありません。先に bulk を回してください。")
+    q = pd.concat(qframes, ignore_index=True)
+    q["_d"] = pd.to_datetime(q[date_col].astype(str))
+    q[code_col] = q[code_col].astype(str)
+    q = q.dropna(subset=["_d", close_col]).drop_duplicates(["_d", code_col])
+
+    n_before = len(mg)
+    mg = mg.merge(q[["_d", code_col, close_col]], on=["_d", code_col], how="left")
+    n_noprice = mg[close_col].isna().sum()
+    if n_noprice:
+        print(f"  ⚠ {n_noprice} 行（{n_noprice / n_before * 100:.2f}%）は"
+              "その日の終値が無く、金額に直せません。落とします。")
+        print("    残高だけあって株価が無い銘柄は、上場廃止・売買停止などが典型。")
+    mg = mg.dropna(subset=[close_col])
+
+    vol_cols = [c for c in MARGIN_VOLUME_COLS if c in mg.columns]
+    if not vol_cols:
+        raise KeyError(
+            f"株数の列が見つかりません。あるのは {list(mg.columns)}。"
+            "MARGIN_VOLUME_COLS を実レスポンスに合わせてください。")
+    for c in vol_cols:
+        mg[c + "Val"] = mg[c] * mg[close_col]
+    val_cols = [c + "Val" for c in vol_cols]
+
+    # 業種は as-of で当てる（売買代金パネルと同じ扱い。仕様書 §4-2）
+    master = pd.read_parquet(paths["raw_master"] / "master_changelog.parquet")
+    m = master[[code_col, sec_col, "_asof"]].copy()
+    m["_d"] = pd.to_datetime(m["_asof"])
+    m = m.dropna(subset=["_d"]).sort_values("_d")
+    m[code_col] = m[code_col].astype(str)
+    mg = mg.sort_values("_d")
+    mg = pd.merge_asof(mg, m[[code_col, sec_col, "_d"]],
+                       on="_d", by=code_col, direction="backward")
+    mg = mg.rename(columns={sec_col: "_sector"})
+    n_lost = mg["_sector"].isna().sum()
+    if n_lost:
+        print(f"  ⚠ {n_lost} 行は、その日より前のマスタが無く業種を当てられません"
+              f"（全体の {n_lost / len(mg) * 100:.2f}%）。")
+    mg = mg.dropna(subset=["_sector"])
+
+    if not keep_other:
+        drop = mg["_sector"].astype(str).str.strip().isin(NON_SECTOR_CODES)
+        if drop.any():
+            share = mg.loc[drop, val_cols[0]].sum() / mg[val_cols[0]].sum() * 100
+            print(f"  「その他」を落とします: {drop.sum()} 行、"
+                  f"{val_cols[0]} の {share:.1f}%")
+            mg = mg[~drop]
+
+    panel = (mg.groupby(["_d", "_sector"])[val_cols].sum()
+             .unstack("_sector").sort_index())
+    panel.index.name = "date"
+
+    out = paths["interim"] / "sector_margin_value_sector17.parquet"
+    panel.to_parquet(out, compression="zstd")
+    log_fetch(paths["meta"], {"dataset": "sector_margin_value",
+                              "shape": list(panel.shape), "path": str(out)})
+    print(f"  -> {out}  {panel.shape[0]}週 × {len(val_cols)}指標 × "
+          f"{panel.shape[1] // len(val_cols)}業種（単位: 円）")
+    return panel
+
+
 def export_flow_csv(root: str | Path, out: str | Path,
                     sector_col: str = "sector17") -> Path:
     """ブラウザ側（web/index.html）が読む形の CSV を書き出す。
@@ -1109,6 +1293,54 @@ def export_flow_csv(root: str | Path, out: str | Path,
     print(f"  -> {out}  ({size:.0f} KB, {panel.shape[0]}日 × {panel.shape[1]}業種)")
     print("     ブラウザ側の「CSV を選ぶ」に、このファイルを渡してください。")
     return out
+
+
+def export_extras_csv(root: str | Path, out: str | Path, kind: str) -> Path:
+    """フェーズ6の突合用に、金額パネルを CSV で書き出す。
+
+    kind="margin_long"  信用買残（円）。sector_margin_value の LongVolVal
+    kind="margin_short" 信用売残（円）。同 ShrtVolVal
+    kind="short_ratio"  空売り比率（0〜1）。金額ベースで
+                        (規制あり + 規制なし) / 総売り金額
+
+    どれも売買代金パネルと同じ形（1列目が日付、2列目以降が業種）にして
+    返すので、そのまま web/flow-engine.js の parseCsv に渡せる。
+    """
+    paths = storage_paths(root)
+
+    if kind in ("margin_long", "margin_short"):
+        src = paths["interim"] / "sector_margin_value_sector17.parquet"
+        if not src.exists():
+            raise FileNotFoundError(f"{src} がありません。先に extras-panel を回してください。")
+        mv = pd.read_parquet(src)
+        col = "LongVolVal" if kind == "margin_long" else "ShrtVolVal"
+        if col not in set(c[0] for c in mv.columns):
+            raise KeyError(f"{col} がありません。あるのは {sorted(set(c[0] for c in mv.columns))}")
+        panel = mv[col].copy()
+    elif kind == "short_ratio":
+        src = paths["interim"] / "sector_short_ratio_sector17.parquet"
+        if not src.exists():
+            raise FileNotFoundError(f"{src} がありません。先に extras-panel を回してください。")
+        sr = pd.read_parquet(src)
+        num = sr["ShrtWithResVa"] + sr["ShrtNoResVa"]
+        den = sr["SellExShortVa"] + num
+        panel = (num / den)
+    else:
+        raise ValueError(f"kind は margin_long / margin_short / short_ratio。渡されたのは {kind}")
+
+    # 業種コードを数値順に並べる。文字列順だと 1, 10, 11, ... になる
+    try:
+        panel = panel[sorted(panel.columns, key=lambda c: int(str(c)))]
+    except ValueError:
+        panel = panel[sorted(panel.columns, key=str)]
+
+    panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
+    panel.index.name = "date"
+    out = Path(out).expanduser()
+    panel.to_csv(out, encoding="utf-8")
+    print(f"  -> {out}  ({panel.shape[0]}行 × {panel.shape[1]}業種, kind={kind})")
+    return out
+
 
 
 # ---------------------------------------------------------------------------
@@ -1157,9 +1389,18 @@ def main(argv=None) -> int:
     p5.add_argument("--keep-other", action="store_true",
                     help="業種 99「その他」も1業種として残す（既定は落とす）")
 
+    p5b = sub.add_parser("extras-panel",
+                         help="フェーズ6: 空売り比率と信用残高を業種別・金額に直す")
+    p5b.add_argument("--root", required=True)
+    p5b.add_argument("--keep-other", action="store_true",
+                     help="業種 99「その他」も1業種として残す（既定は落とす）")
+
     p6 = sub.add_parser("csv", help="ブラウザに渡す CSV を書き出す")
     p6.add_argument("--root", required=True)
     p6.add_argument("--out", required=True)
+    p6.add_argument("--kind", default="turnover",
+                    choices=["turnover", "margin_long", "margin_short", "short_ratio"],
+                    help="turnover は売買代金パネル。ほかはフェーズ6の突合用")
     p6.add_argument("--sector", default="sector17")
 
     a = ap.parse_args(argv)
@@ -1211,8 +1452,18 @@ def main(argv=None) -> int:
                               keep_other=a.keep_other)
         return 0
 
+    if a.cmd == "extras-panel":
+        print("=== 空売り比率（もともと金額）===")
+        build_short_ratio_panel(a.root, keep_other=a.keep_other)
+        print("=== 信用残高（株数 × 終値 → 金額）===")
+        build_margin_value_panel(a.root, keep_other=a.keep_other)
+        return 0
+
     if a.cmd == "csv":
-        export_flow_csv(a.root, a.out, a.sector)
+        if a.kind == "turnover":
+            export_flow_csv(a.root, a.out, a.sector)
+        else:
+            export_extras_csv(a.root, a.out, a.kind)
         return 0
 
     return 1
