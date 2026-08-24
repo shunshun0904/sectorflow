@@ -201,8 +201,14 @@ class RegimeMatrix(unittest.TestCase):
             self.d.diagnose_regime(2100.0, self.poc, D.TREND_DECREASING),
             D.REGIME_A,
         )
+        # プロンプト版は「POC のすぐ上（+1%〜+5%）」なので、2100.01 は
+        # まだ引き付けられていない側。SDD 版の条件式は下限を落としていた。
         self.assertEqual(
             self.d.diagnose_regime(2100.01, self.poc, D.TREND_DECREASING),
+            D.REGIME_A,
+        )
+        self.assertEqual(
+            self.d.diagnose_regime(2121.0, self.poc, D.TREND_DECREASING),
             D.REGIME_B,
         )
 
@@ -611,12 +617,15 @@ class TopSectors(unittest.TestCase):
             D.COL_DATE: pd.to_datetime(["2026-01-14"] * 4),
             D.COL_STRESS: [50.0, 10.0, 30.0, 20.0],
         })
+        # プロンプト版 ロジック②は「3週連続で買い越し」。
+        # 1週ぶんだけ渡してもゲートは開かない。
         self.flow_buy = pd.DataFrame({
-            D.COL_DATE: pd.to_datetime(["2026-01-05"]),
-            D.COL_SECTION: [D.SECTION_FOREIGN],
-            D.COL_NET_BUY: [1_000.0],
+            D.COL_DATE: pd.to_datetime(["2025-12-19", "2025-12-26", "2026-01-05"]),
+            D.COL_SECTION: [D.SECTION_FOREIGN] * 3,
+            D.COL_NET_BUY: [1_000.0, 2_000.0, 1_500.0],
         })
-        self.flow_sell = self.flow_buy.assign(**{D.COL_NET_BUY: [-1_000.0]})
+        self.flow_sell = self.flow_buy.assign(
+            **{D.COL_NET_BUY: [1_000.0, 2_000.0, -1_000.0]})
 
     def test_lowest_stress_comes_first(self):
         a = D.SectorMomentumAnalyzer(sector_config=D.TopSectorConfig(top_n=2))
@@ -656,7 +665,7 @@ class TopSectors(unittest.TestCase):
 
     def test_other_sections_do_not_open_the_gate(self):
         a = D.SectorMomentumAnalyzer(sector_config=D.TopSectorConfig(top_n=2))
-        individual = self.flow_buy.assign(**{D.COL_SECTION: [D.SECTION_INDIVIDUAL]})
+        individual = self.flow_buy.assign(**{D.COL_SECTION: D.SECTION_INDIVIDUAL})
         self.assertEqual(a.filter_top_sectors(self.stress, individual), [])
 
     def test_as_of_falls_back_to_the_latest_earlier_date(self):
@@ -811,6 +820,328 @@ class Loader(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# プロンプト版 ロジック② 海外投資家の「3週連続で買い越し」
+#
+# SDD 版はこの条件を落としていて、最新1週だけの判定になっていた。
+# ---------------------------------------------------------------------------
+
+class ForeignStreak(unittest.TestCase):
+
+    def setUp(self):
+        self.a = D.SectorMomentumAnalyzer()
+        self.stress = pd.DataFrame({
+            D.COL_SECTOR17: ["1", "2"],
+            D.COL_DATE: pd.to_datetime(["2026-02-02"] * 2),
+            D.COL_STRESS: [50.0, 10.0],
+        })
+
+    def _flow(self, values, dates=None):
+        # 古いほうから詰める。末尾から採ると、値の本数を変えたときに
+        # 日付までずれて、公表ラグの検査が別のものになる。
+        dates = dates or ["2026-01-02", "2026-01-09", "2026-01-16",
+                          "2026-01-23"][:len(values)]
+        return pd.DataFrame({
+            D.COL_DATE: pd.to_datetime(dates),
+            D.COL_SECTION: D.SECTION_FOREIGN,
+            D.COL_NET_BUY: list(values),
+        })
+
+    def test_three_consecutive_weeks_open_the_gate(self):
+        flow = self._flow([100.0, 200.0, 300.0])
+        self.assertEqual(self.a.foreign_flow_streak(flow, "2026-02-02"), 3)
+        self.assertEqual(self.a.filter_top_sectors(self.stress, flow), ["2", "1"])
+
+    def test_two_weeks_are_not_enough(self):
+        # 3週ぶんあるが、いちばん古い週が売り越し → 連続は2週
+        flow = self._flow([-100.0, 200.0, 300.0])
+        self.assertEqual(self.a.foreign_flow_streak(flow, "2026-02-02"), 2)
+        self.assertEqual(self.a.filter_top_sectors(self.stress, flow), [])
+
+    def test_a_sell_week_in_the_middle_resets_the_streak(self):
+        flow = self._flow([100.0, -50.0, 300.0])
+        self.assertEqual(self.a.foreign_flow_streak(flow, "2026-02-02"), 1)
+        self.assertEqual(self.a.filter_top_sectors(self.stress, flow), [])
+
+    def test_the_most_recent_week_is_the_one_that_must_be_positive(self):
+        flow = self._flow([100.0, 200.0, -300.0])
+        self.assertEqual(self.a.foreign_flow_streak(flow, "2026-02-02"), 0)
+        self.assertEqual(self.a.filter_top_sectors(self.stress, flow), [])
+
+    def test_four_positive_weeks_also_pass(self):
+        flow = self._flow([100.0, 200.0, 300.0, 400.0])
+        self.assertEqual(self.a.foreign_flow_streak(flow, "2026-02-02"), 4)
+        self.assertEqual(self.a.filter_top_sectors(self.stress, flow), ["2", "1"])
+
+    def test_only_two_observations_is_fail_safe(self):
+        # 連続が途切れたのではなく、そもそも3週ぶん公表されていない。
+        # 通すと、取得直後や上場直後に必ず買いが出る。
+        flow = self._flow([100.0, 200.0])
+        self.assertEqual(self.a.filter_top_sectors(self.stress, flow), [])
+
+    def test_unpublished_weeks_do_not_count(self):
+        # 判断日 2026-01-20 の時点で公表済みなのは 01-02 と 01-09 だけ
+        # （+6日）。01-16 は 01-22 から。
+        flow = self._flow([100.0, 200.0, 300.0])
+        self.assertEqual(self.a.foreign_flow_streak(flow, "2026-01-20"), 2)
+        self.assertEqual(
+            self.a.filter_top_sectors(self.stress, flow, as_of="2026-01-20"), [])
+        self.assertEqual(self.a.foreign_flow_streak(flow, "2026-01-22"), 3)
+
+    def test_one_week_mode_restores_the_sdd_behaviour(self):
+        a = D.SectorMomentumAnalyzer(
+            sector_config=D.TopSectorConfig(top_n=1, foreign_consecutive_weeks=1))
+        flow = self._flow([-100.0, -200.0, 300.0])
+        self.assertEqual(a.filter_top_sectors(self.stress, flow), ["2"])
+
+
+# ---------------------------------------------------------------------------
+# プロンプト版 ロジック③ N 分割ビン（30〜50ビン）
+# ---------------------------------------------------------------------------
+
+class ProfileByCount(unittest.TestCase):
+
+    def setUp(self):
+        self.d = D.VolumeProfileDiagnoser()
+
+    def test_range_is_divided_into_n_bins(self):
+        df = pd.DataFrame({
+            D.COL_CLOSE: [1000.0, 1500.0, 2000.0],
+            D.COL_VOLUME: [1.0, 5.0, 1.0],
+        })
+        profile, poc_mid = self.d.calculate_profile(df, n_bins=10)
+        self.assertEqual(len(profile), 10)
+        self.assertEqual(profile["PriceBin"].iloc[0].left, 1000.0)
+        self.assertEqual(profile["PriceBin"].iloc[-1].right, 2000.0)
+        self.assertEqual(poc_mid, 1550.0)
+
+    def test_the_maximum_lands_in_the_last_bin(self):
+        # 右端は開いているので、最大値がどこにも入らないと出来高が消える。
+        df = pd.DataFrame({D.COL_CLOSE: [100.0, 200.0], D.COL_VOLUME: [1.0, 9.0]})
+        profile, _ = self.d.calculate_profile(df, n_bins=4)
+        self.assertEqual(profile["VolumeSum"].sum(), 10.0)
+        self.assertEqual(profile["VolumeSum"].iloc[-1], 9.0)
+
+    def test_empty_bins_are_kept(self):
+        df = pd.DataFrame({D.COL_CLOSE: [100.0, 200.0], D.COL_VOLUME: [1.0, 1.0]})
+        profile, _ = self.d.calculate_profile(df, n_bins=5)
+        self.assertEqual(len(profile), 5)
+        self.assertEqual((profile["VolumeSum"] == 0).sum(), 3)
+
+    def test_flat_prices_collapse_to_one_bin(self):
+        df = pd.DataFrame({D.COL_CLOSE: [500.0] * 3, D.COL_VOLUME: [1.0] * 3})
+        profile, poc_mid = self.d.calculate_profile(df, n_bins=30)
+        self.assertEqual(len(profile), 1)
+        self.assertAlmostEqual(poc_mid, 500.0, places=6)
+
+    def test_n_bins_moves_when_a_new_high_appears(self):
+        # これが n_bins の弱点。境界が Min〜Max に貼り付いているので、
+        # 新高値が1本出るだけで POC が別の価格に移る。
+        # bin_size のほうは動かない（VolumeProfile の検査で押さえてある）。
+        base = pd.DataFrame({
+            D.COL_CLOSE: [2050.0] * 10 + [2350.0],
+            D.COL_VOLUME: [100.0] * 10 + [5.0],
+        })
+        _, before = self.d.calculate_profile(base, n_bins=10)
+        higher = pd.concat([base, pd.DataFrame({
+            D.COL_CLOSE: [4000.0], D.COL_VOLUME: [1.0]})], ignore_index=True)
+        _, after = self.d.calculate_profile(higher, n_bins=10)
+        self.assertNotEqual(before, after)
+
+    def test_exactly_one_of_bin_size_and_n_bins(self):
+        df = pd.DataFrame({D.COL_CLOSE: [2000.0], D.COL_VOLUME: [1.0]})
+        with self.assertRaises(ValueError):
+            self.d.calculate_profile(df)
+        with self.assertRaises(ValueError):
+            self.d.calculate_profile(df, bin_size=100.0, n_bins=30)
+
+    def test_n_bins_must_be_positive(self):
+        df = pd.DataFrame({D.COL_CLOSE: [2000.0, 2100.0], D.COL_VOLUME: [1.0, 1.0]})
+        with self.assertRaises(ValueError):
+            self.d.calculate_profile(df, n_bins=0)
+
+
+# ---------------------------------------------------------------------------
+# プロンプト版 ロジック① 単純平均
+# ---------------------------------------------------------------------------
+
+class EqualWeighting(unittest.TestCase):
+
+    def setUp(self):
+        self.a = D.SectorMomentumAnalyzer()
+        self.joined = pd.DataFrame({
+            D.COL_CODE: ["10000", "20000"],
+            D.COL_DATE: pd.to_datetime(["2026-01-14"] * 2),
+            D.COL_PRESSURE: [10.0, 20.0],
+        })
+        self.info = pd.DataFrame({
+            D.COL_CODE: ["10000", "20000"],
+            D.COL_SECTOR17: ["9", "9"],
+            D.COL_MKTCAP: [900.0, 100.0],
+        })
+
+    def test_equal_gives_one_vote_each(self):
+        out = self.a.aggregate_sector_stress(self.joined, self.info, weighting="equal")
+        self.assertAlmostEqual(out[D.COL_STRESS].iloc[0], 15.0)
+
+    def test_mktcap_is_dominated_by_the_large_stock(self):
+        out = self.a.aggregate_sector_stress(self.joined, self.info, weighting="mktcap")
+        self.assertAlmostEqual(out[D.COL_STRESS].iloc[0], 11.0)
+
+    def test_equal_counts_stocks_with_no_market_cap(self):
+        info = self.info.copy()
+        info.loc[1, D.COL_MKTCAP] = np.nan
+        eq = self.a.aggregate_sector_stress(self.joined, info, weighting="equal")
+        cap = self.a.aggregate_sector_stress(self.joined, info, weighting="mktcap")
+        self.assertAlmostEqual(eq[D.COL_STRESS].iloc[0], 15.0)
+        self.assertAlmostEqual(cap[D.COL_STRESS].iloc[0], 10.0)
+
+    def test_unknown_weighting_raises(self):
+        with self.assertRaises(ValueError):
+            self.a.aggregate_sector_stress(self.joined, self.info, weighting="vwap")
+
+
+# ---------------------------------------------------------------------------
+# プロンプト版 §2  3レイヤーの連動
+#
+# Layer 3 に渡るのは Layer 1-2 を通った業種の銘柄だけであること。
+# ここが切れると「強いセクターの土俵に立つ」が効かなくなる。
+# ---------------------------------------------------------------------------
+
+class ThreeLayerFunnel(unittest.TestCase):
+
+    def setUp(self):
+        n = 250
+        dates = pd.bdate_range("2025-09-01", periods=n)
+
+        def stock(code, last_close):
+            closes = [2050.0] * (n - 1) + [last_close]
+            volumes = [100_000.0] * (n - 1) + [1.0]
+            return price_frame(code, dates, closes, volumes)
+
+        # 10000 と 20000 はどちらも診断B の形（POC の +2.4%）。
+        # 業種だけが違う。
+        self.prices = pd.concat([stock("10000", 2150.0), stock("20000", 2150.0)],
+                                ignore_index=True)
+
+        weeks = pd.bdate_range("2025-09-05", periods=52, freq="W-FRI")
+        # どちらも「1年で買い残が半減」＝ 診断B の条件は満たす。
+        # 水準だけ 20000 を10倍にして、業種のストレスに差を付ける。
+        # 同点にすると、業種コードの文字列順で割れる（"15" < "9"）。
+        self.margins = pd.concat([
+            pd.DataFrame({
+                D.COL_CODE: code,
+                D.COL_DATE: weeks,
+                D.COL_MARGIN_BUY: list(np.linspace(2000.0, 1000.0, 52) * scale),
+                D.COL_MARGIN_SELL: [0.0] * 52,
+            }) for code, scale in (("10000", 1.0), ("20000", 10.0))
+        ], ignore_index=True)
+
+        # 10000 は業種 9（ストレス小）、20000 は業種 15（ストレス大）
+        self.info = pd.DataFrame({
+            D.COL_CODE: ["10000", "20000"],
+            D.COL_SECTOR17: ["9", "15"],
+            D.COL_MKTCAP: [1_000.0, 1_000.0],
+        })
+
+        last = dates[-1]
+        self.flow = pd.DataFrame({
+            D.COL_DATE: [last - pd.Timedelta(days=d) for d in (21, 14, 8)],
+            D.COL_SECTION: D.SECTION_FOREIGN,
+            D.COL_NET_BUY: [100.0, 200.0, 300.0],
+        })
+
+    def _pipeline(self, top_n=1):
+        return D.DemandFlowPipeline(
+            analyzer=D.SectorMomentumAnalyzer(
+                sector_config=D.TopSectorConfig(top_n=top_n))
+        )
+
+    def test_only_stocks_in_the_top_sector_are_diagnosed(self):
+        r = self._pipeline(top_n=1).run(
+            self.prices, self.margins, self.info, self.flow, bin_size=100.0)
+        seen = [v.code for v in (r.buy + r.avoid + r.watch)]
+        self.assertEqual(r.top_sectors, ["9"])
+        self.assertEqual(seen, ["10000"])
+        # 20000 も形は診断B だが、業種が落ちたので見に行かない
+        self.assertEqual(r.buy_codes, ["10000"])
+
+    def test_widening_layer1_lets_the_second_stock_through(self):
+        r = self._pipeline(top_n=2).run(
+            self.prices, self.margins, self.info, self.flow, bin_size=100.0)
+        self.assertEqual(sorted(r.buy_codes), ["10000", "20000"])
+
+    def test_layer2_gate_stops_everything(self):
+        sell = self.flow.copy()
+        sell.loc[sell.index[-1], D.COL_NET_BUY] = -1.0
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, sell, bin_size=100.0)
+        self.assertEqual(r.buy_codes, [])
+        self.assertEqual(r.top_sectors, [])
+        self.assertFalse(r.gate_open)
+        self.assertIn("ゲートが閉じ", r.note)
+
+    def test_no_flow_at_all_is_fail_safe(self):
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, None, bin_size=100.0)
+        self.assertEqual(r.buy_codes, [])
+        self.assertFalse(r.gate_open)
+
+    def test_verdicts_carry_the_sector(self):
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, self.flow, bin_size=100.0)
+        self.assertEqual(r.buy[0].sector17, "9")
+        self.assertIsNotNone(r.buy[0].sector_stress)
+
+    def test_streak_is_reported(self):
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, self.flow, bin_size=100.0)
+        self.assertEqual(r.foreign_streak, 3)
+
+    def test_output_frame_has_the_columns_a_report_needs(self):
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, self.flow, bin_size=100.0)
+        df = r.to_frame("buy")
+        for col in ("Code", "Sector17Code", "Regime", "Action",
+                    "CurrentPrice", "POCLow", "POCHigh", "DistanceFromPOC"):
+            self.assertIn(col, df.columns)
+        self.assertAlmostEqual(df["DistanceFromPOC"].iloc[0], 2150.0 / 2100.0 - 1.0)
+
+    def test_empty_result_still_produces_an_empty_frame(self):
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, None, bin_size=100.0)
+        self.assertEqual(len(r.to_frame("buy")), 0)
+        self.assertIn("Code", r.to_frame("buy").columns)
+
+    def test_summary_is_printable(self):
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, self.flow, bin_size=100.0)
+        text = r.summary()
+        self.assertIn("買い推奨", text)
+        self.assertIn("3 週", text)
+
+    def test_undiagnosable_stock_is_not_silently_dropped(self):
+        bad = self.prices.copy()
+        bad.loc[bad[D.COL_CODE] == "10000", D.COL_CLOSE] = np.nan
+        r = self._pipeline().run(
+            bad, self.margins, self.info, self.flow, bin_size=100.0)
+        seen = [v.code for v in (r.buy + r.avoid + r.watch)]
+        self.assertIn("10000", seen)
+        self.assertEqual(r.buy_codes, [])
+        # 表も作れること。診断不能な銘柄の POC は [0, 0] なので、
+        # POC からの距離をそのまま割ると 0 除算で表全体が落ちる。
+        df = r.to_frame("all")
+        self.assertIn("10000", df["Code"].tolist())
+        self.assertTrue(pd.isna(df.set_index("Code").loc["10000", "DistanceFromPOC"]))
+
+    def test_as_of_uses_only_data_up_to_that_day(self):
+        cut = pd.Timestamp("2026-01-30")
+        r = self._pipeline().run(
+            self.prices, self.margins, self.info, self.flow,
+            as_of=cut, bin_size=100.0)
+        self.assertEqual(r.as_of, cut)
+
+
+# ---------------------------------------------------------------------------
 # 端から端まで（見本データ）
 # ---------------------------------------------------------------------------
 
@@ -839,9 +1170,9 @@ class EndToEnd(unittest.TestCase):
         })
 
         flow = pd.DataFrame({
-            D.COL_DATE: pd.to_datetime(["2026-01-05"]),
-            D.COL_SECTION: [D.SECTION_FOREIGN],
-            D.COL_NET_BUY: [500.0],
+            D.COL_DATE: pd.to_datetime(["2025-12-19", "2025-12-26", "2026-01-05"]),
+            D.COL_SECTION: [D.SECTION_FOREIGN] * 3,
+            D.COL_NET_BUY: [500.0, 600.0, 700.0],
         })
 
         pressure = analyzer.calculate_margin_pressure(prices, margins)

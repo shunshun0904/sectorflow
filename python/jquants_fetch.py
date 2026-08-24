@@ -100,6 +100,20 @@ ENDPOINT_CANDIDATES = {
         "/v2/markets/weekly-margin-interest",
         "/v2/markets/weekly_margin_interest",
     ],
+    # 投資部門別売買状況（需給フロー投資システムの Layer 2 が使う）。
+    # ★ どれも未検証。probe を通していない。
+    # 仕様書は /markets/trading_by_investor_type と名指ししているが、
+    # これは V1 の綴りである可能性が高い。他の4つはすべて V2 で
+    # ハイフン区切りだったので、その線も並べてある。
+    #
+    # なお、これは市場区分（プライム等）ごとの集計で、17業種の内訳は
+    # 持たない。業種別に結合することはできない（demand_flow.py の C.1）。
+    "investor_type": [
+        "/v2/markets/trades-spec",
+        "/v2/markets/trading-by-investor-type",
+        "/v2/markets/trading_by_investor_type",
+        "/v2/markets/investor-type",
+    ],
 }
 
 # レスポンス JSON のデータ本体キー。エンドポイントごとに異なる可能性がある。

@@ -2,17 +2,40 @@
 需給フロー投資システム
 ======================
 
-SDD Spec「需給フロー投資システム」§2〜§4 の実装。
+仕様書は2つある。docs/demand_flow_spec.md に両方が入っている。
+
+    プロンプト版  元の文章。3レイヤーの連動と、細かい条件はこちらが持つ
+    SDD 版        そこから生成した構造化仕様。型と数式はこちらが持つ
+
+食い違うところはプロンプト版を採る（そちらが元だから）。実際に食い違ったのは
+診断B の下限（プロンプト版 +1%、SDD 版は下限なし）と、海外投資家の
+3週連続買い越し（SDD 版はこの条件ごと落ちていた）の2点。どちらも引数で
+SDD 版の挙動に戻せる。
 
 このモジュールは I/O をしない。DataFrame を受け取って DataFrame を返す。
 実データ（data/jquants/ の parquet）を仕様書の語彙に直す変換は
-最後の「実データとの接続」節にまとめてある。
+「実データとの接続」節に、ディスクから読んで回す口は最後の
+「自動出力」節にまとめてある。
 
 構成
 ----
-    SectorMomentumAnalyzer   §3.1  Layer 1 & 2  業種別の信用需給ストレス
-    VolumeProfileDiagnoser   §3.2  Layer 3      価格帯別出来高と3段階診断
-    DemandFlowPipeline       §4    買い推奨リスト／厳禁リストへの振り分け
+    SectorMomentumAnalyzer   Layer 1 & 2  業種別の信用需給ストレスと
+                                          海外投資家フローのゲート
+    VolumeProfileDiagnoser   Layer 3      価格帯別出来高と3段階診断
+    DemandFlowPipeline       連動         Layer 1→2→3 を1本に通す
+                                          （run）／Layer 3 だけ（screen）
+
+3レイヤーは独立したインジケーターではなく、段階的な絞り込みである。
+
+    全業種 ─(Layer 1: 信用需給ストレスで上位N業種)─→ 上位業種
+           ─(Layer 2: 海外投資家の3週連続買い越し)─→ ゲート開／閉
+           ─(Layer 3: その業種の銘柄だけを診断)───→ 買い推奨リスト
+
+Layer 3 に渡るのは Layer 1-2 を通った業種の銘柄だけ。ここを切ると
+「強いセクターの土俵に立つ」が効かなくなり、全銘柄から診断B を拾う
+だけの別物になる。
+
+    python python/demand_flow.py screen --root data/jquants --out buy.csv
 
 ★ 仕様書のスキーマと実 API の食い違い（2026-08-20 実測）
 --------------------------------------------------------
@@ -204,22 +227,30 @@ class TopSectorConfig:
         §3.2 の診断Bも「信用買い残が減っている（需給が軽い）」ときに
         買いとしているので、小さいほど良い。既定は昇順。
     foreign_gate
-        海外投資家が売り越しなら候補を出さないか。
+        Layer 2。海外投資家の買い越しが続いていなければ候補を出さない。
         投資部門別情報は業種別の内訳を持たないので、業種ごとの結合は
         できない。市場全体のゲートとしてのみ使える。
+    foreign_consecutive_weeks
+        「3週連続で買い越しているか」（プロンプト版 ロジック②）。
+        直近の公表済み N 週がすべて閾値を超えていることを見る。
+        SDD 版はこの条件を落としていて、最新1週だけになっていた。
+        1 を渡せば最新1週だけの判定に戻る。
     min_foreign_net_buying
         ゲートの閾値。既定 0.0（売り越しなら止める）。
     flow_publication_lag_days
         投資部門別情報の公表ラグ（暦日）。週次で、翌週木曜に出る。
     require_flow
-        フローが1行も無いときにどうするか。True なら空を返す
+        フローが足りないときにどうするか。True なら空を返す
         （metadata の Fail-Safe に倒す）。False ならゲートを素通り。
+        「3週ぶん揃っていない」も足りない側に数える ── 2週しか無いのに
+        通すと、上場直後や取得直後に必ず買いが出る。
     """
 
     top_n: int = 3
     ascending: bool = True
     foreign_gate: bool = True
     foreign_section: str = SECTION_FOREIGN
+    foreign_consecutive_weeks: int = 3
     min_foreign_net_buying: float = 0.0
     flow_publication_lag_days: int = 6
     require_flow: bool = True
@@ -319,6 +350,7 @@ class SectorMomentumAnalyzer:
         self,
         joined_df: pd.DataFrame,
         info: pd.DataFrame,
+        weighting: str = "mktcap",
     ) -> pd.DataFrame:
         """業種別の時価総額加重平均ストレスを返す。
 
@@ -330,6 +362,15 @@ class SectorMomentumAnalyzer:
             [Code, Sector17Code, MarketCapitalization]。
             Date 列があれば時点別の業種・時価総額として as-of 結合する
             （実 API の MktCap は日足に付いているので、こちらが本筋）。
+        weighting
+            'mktcap'（時価総額加重、既定）か 'equal'（単純平均）。
+            プロンプト版 ロジック① が「時価総額加重平均（または単純平均）」
+            としているので両方できる。
+
+            単純平均にすると、時価総額の小さい銘柄も1票になる。業種の
+            「多くの銘柄で需給が軽くなっているか」を見たいときはこちら。
+            加重だと業種内の1〜2銘柄でほぼ決まる（電機・精密のように
+            上位が突出している業種では顕著）。
 
         Returns
         -------
@@ -369,8 +410,18 @@ class SectorMomentumAnalyzer:
                      .drop_duplicates([COL_CODE], keep="last"))
             merged = left.merge(right, on=COL_CODE, how="left")
 
-        merged = merged.dropna(subset=[COL_SECTOR17, COL_PRESSURE, COL_MKTCAP])
-        merged = merged[merged[COL_MKTCAP] > 0]
+        if weighting not in ("mktcap", "equal"):
+            raise ValueError(f"weighting は 'mktcap' か 'equal': {weighting!r}")
+
+        need = [COL_SECTOR17, COL_PRESSURE]
+        if weighting == "mktcap":
+            need.append(COL_MKTCAP)
+        merged = merged.dropna(subset=need)
+        if weighting == "mktcap":
+            merged = merged[merged[COL_MKTCAP] > 0]
+        else:
+            # 単純平均は全員1票。時価総額が欠けている銘柄も数える。
+            merged = merged.assign(**{COL_MKTCAP: 1.0})
         if merged.empty:
             return pd.DataFrame(columns=[COL_SECTOR17, COL_DATE, COL_STRESS])
 
@@ -442,33 +493,84 @@ class SectorMomentumAnalyzer:
                                    ascending=[cfg.ascending, True])
         return ranked[COL_SECTOR17].astype(str).head(cfg.top_n).tolist()
 
+    def foreign_flow_streak(
+        self,
+        trading_flow: pd.DataFrame,
+        when: pd.Timestamp | str | None = None,
+    ) -> int:
+        """判断日の時点で、海外投資家が何週連続で買い越しているかを返す。
+
+        公表済み（Date + flow_publication_lag_days <= when）の週だけを
+        新しいほうから数え、閾値を割った週で止める。
+
+        週次データが飛んでいても「連続」と数える点は承知しておくこと。
+        欠測を挟んで数えないようにするには、呼ぶ側で埋めてから渡す。
+        """
+        cfg = self.sector_config
+        if trading_flow is None or len(trading_flow) == 0:
+            return 0
+
+        _require_columns(trading_flow, [COL_DATE, COL_SECTION, COL_NET_BUY],
+                         "foreign_flow_streak(trading_flow)")
+        f = trading_flow.copy()
+        f[COL_DATE] = _to_ns(f[COL_DATE])
+        f = f[f[COL_SECTION].astype(str) == cfg.foreign_section]
+        f = f.dropna(subset=[COL_DATE, COL_NET_BUY])
+        if f.empty:
+            return 0
+
+        f["_available_from"] = f[COL_DATE] + pd.Timedelta(days=cfg.flow_publication_lag_days)
+        if when is not None:
+            f = f[f["_available_from"] <= pd.Timestamp(when)]
+        if f.empty:
+            return 0
+
+        f = f.sort_values("_available_from").drop_duplicates(COL_DATE, keep="last")
+        streak = 0
+        for value in reversed(f[COL_NET_BUY].tolist()):
+            if value > cfg.min_foreign_net_buying:
+                streak += 1
+            else:
+                break
+        return streak
+
     def _foreign_flow_is_positive(
         self,
         trading_flow: pd.DataFrame,
         when: pd.Timestamp,
     ) -> bool:
-        """判断日の時点で公表済みの、直近の海外投資家フローが買い越しか。"""
+        """Layer 2 のゲート。N週連続の買い越しが確認できたか。"""
         cfg = self.sector_config
+        need = max(1, cfg.foreign_consecutive_weeks)
 
         if trading_flow is None or len(trading_flow) == 0:
             return not cfg.require_flow
 
         _require_columns(trading_flow, [COL_DATE, COL_SECTION, COL_NET_BUY],
                          "filter_top_sectors(trading_flow)")
+
+        # 観測そのものが N 週ぶん無いなら「確認できていない」。
+        # 連続が途切れて 0 になったのとは別だが、どちらも通さない。
+        available = self._published_foreign_rows(trading_flow, when)
+        if len(available) < need:
+            return not cfg.require_flow
+
+        return self.foreign_flow_streak(trading_flow, when) >= need
+
+    def _published_foreign_rows(
+        self,
+        trading_flow: pd.DataFrame,
+        when: pd.Timestamp,
+    ) -> pd.DataFrame:
+        cfg = self.sector_config
         f = trading_flow.copy()
         f[COL_DATE] = _to_ns(f[COL_DATE])
         f = f[f[COL_SECTION].astype(str) == cfg.foreign_section]
         f = f.dropna(subset=[COL_DATE, COL_NET_BUY])
         if f.empty:
-            return not cfg.require_flow
-
+            return f
         f["_available_from"] = f[COL_DATE] + pd.Timedelta(days=cfg.flow_publication_lag_days)
-        f = f[f["_available_from"] <= when]
-        if f.empty:
-            return not cfg.require_flow
-
-        latest = f.sort_values("_available_from").iloc[-1]
-        return bool(latest[COL_NET_BUY] > cfg.min_foreign_net_buying)
+        return f[f["_available_from"] <= when].drop_duplicates(COL_DATE, keep="last")
 
 
 # ---------------------------------------------------------------------------
@@ -479,8 +581,14 @@ class SectorMomentumAnalyzer:
 class RegimeConfig:
     """diagnose_regime / classify_margin_trend の設定。
 
+    lower_band
+        診断B の下限。プロンプト版仕様書は「POC のすぐ上（+1%〜+5%）」
+        と書いており、下限が 1% ある。SDD 版 §3.2 の条件式
+        （poc_bin.right < current_price）は下限を落としてしまっていて、
+        POC の +0.01% でも買いになる。プロンプト版のほうが元なので
+        こちらを採る。0.0 を渡せば SDD 版の字面どおりになる。
     upper_band
-        §3.2 Regime_B の「POC の上 5%」。0.05 は仕様書の値。
+        診断B の上限。「+5%」。両版とも同じ。
     trend_lookback
         §4 の「過去1年間」。信用残高は週次なので 52 本。
     trend_bottom_pct / trend_top_pct
@@ -489,6 +597,7 @@ class RegimeConfig:
         観測が少ないうちに 'DECREASING' を出さないための下限。
     """
 
+    lower_band: float = 0.01
     upper_band: float = 0.05
     trend_lookback: int = 52
     trend_bottom_pct: float = 0.20
@@ -507,7 +616,8 @@ class VolumeProfileDiagnoser:
     def calculate_profile(
         self,
         ticker_df: pd.DataFrame,
-        bin_size: float,
+        bin_size: float | None = None,
+        n_bins: int | None = None,
     ) -> tuple[pd.DataFrame, float]:
         """価格帯別出来高と POC の中央値を返す。
 
@@ -516,7 +626,12 @@ class VolumeProfileDiagnoser:
         ticker_df
             [AdjustmentClose, AdjustmentVolume]。1銘柄ぶん。
         bin_size
-            価格帯の幅（円）。
+            価格帯の幅（円）。SDD 版 §3.2 のインターフェイスはこちら。
+        n_bins
+            価格レンジ（Min〜Max）の分割数。プロンプト版 ロジック③の
+            「N 分割（例：30〜50ビン）」はこちら。
+
+        bin_size と n_bins は、どちらか一方だけを渡すこと。
 
         Returns
         -------
@@ -525,16 +640,25 @@ class VolumeProfileDiagnoser:
                       （closed='left'）で、価格の昇順。
             poc_mid_price : 出来高が最大の価格帯の中央値。
 
-        価格帯の境界は bin_size の倍数に固定する（データの最小値から
-        刻むのではない）。そうしないと、1日足すだけで全部の境界が動いて
-        POC が別の帯に移る。同じ銘柄を毎日診断するのに、昨日と今日で
-        帯が違っては話にならない。
+        ★ 2つの刻み方は性質が違う。
+
+        bin_size（既定・推奨）
+            境界を bin_size の倍数に固定する。1日足しても境界は動かない。
+        n_bins
+            境界がデータの Min〜Max に貼り付くので、**新高値か新安値が
+            1本出るだけで全部の境界が動き、POC が別の価格に移る。**
+            昨日「POC は 2,050円」と言ったのに、今日は同じ過去データで
+            「2,080円」になる。毎日回して同じ銘柄を追う使い方だと、
+            これは効いてくる。分割数を仕様書どおりにしたいとき用。
 
         出来高が最大の帯が複数あるときは、価格の低いほうを採る。
         """
         _require_columns(ticker_df, [COL_CLOSE, COL_VOLUME], "calculate_profile(ticker_df)")
-        if not np.isfinite(bin_size) or bin_size <= 0:
-            raise ValueError(f"bin_size は正の有限値である必要があります: {bin_size!r}")
+        if (bin_size is None) == (n_bins is None):
+            raise ValueError(
+                "bin_size と n_bins は、どちらか一方だけを渡してください"
+                f"（bin_size={bin_size!r}, n_bins={n_bins!r}）。"
+            )
 
         d = ticker_df[[COL_CLOSE, COL_VOLUME]].copy()
         d = d[np.isfinite(d[COL_CLOSE]) & np.isfinite(d[COL_VOLUME])]
@@ -546,8 +670,32 @@ class VolumeProfileDiagnoser:
                 " 終値が正である行が要ります。"
             )
 
-        idx = np.floor(d[COL_CLOSE].to_numpy(dtype=float) / bin_size).astype(np.int64)
-        d["_bin"] = idx
+        if n_bins is not None:
+            profile = self._profile_by_count(d, int(n_bins))
+        else:
+            profile = self._profile_by_width(d, float(bin_size))
+
+        # idxmax は最初に現れた最大値の位置を返す。profile は価格の昇順
+        # なので、同点なら価格の低いほうになる。
+        poc_row = profile.loc[profile["VolumeSum"].idxmax()]
+        poc_bin: pd.Interval = poc_row["PriceBin"]
+        poc_mid_price = float((poc_bin.left + poc_bin.right) / 2.0)
+
+        return profile, poc_mid_price
+
+    @staticmethod
+    def _profile_by_width(d: pd.DataFrame, bin_size: float) -> pd.DataFrame:
+        """幅を決めて刻む。境界は bin_size の倍数に固定する。
+
+        データの最小値から刻むと、1日足すだけで全部の境界が動いて POC が
+        別の帯に移る。同じ銘柄を毎日診断するのに、昨日と今日で帯が違っては
+        話にならない。
+        """
+        if not np.isfinite(bin_size) or bin_size <= 0:
+            raise ValueError(f"bin_size は正の有限値である必要があります: {bin_size!r}")
+
+        d = d.copy()
+        d["_bin"] = np.floor(d[COL_CLOSE].to_numpy(dtype=float) / bin_size).astype(np.int64)
 
         agg = (d.groupby("_bin", sort=True)[COL_VOLUME]
                  .sum()
@@ -559,16 +707,42 @@ class VolumeProfileDiagnoser:
         left = np.round(agg["_bin"].to_numpy(dtype=float) * bin_size, 10)
         right = np.round(left + bin_size, 10)
         agg["PriceBin"] = [pd.Interval(l, r, closed="left") for l, r in zip(left, right)]
+        return agg[["PriceBin", "VolumeSum"]].reset_index(drop=True)
 
-        profile = agg[["PriceBin", "VolumeSum"]].reset_index(drop=True)
+    @staticmethod
+    def _profile_by_count(d: pd.DataFrame, n_bins: int) -> pd.DataFrame:
+        """レンジ（Min〜Max）を n_bins 等分する。プロンプト版 ロジック③。
 
-        # idxmax は最初に現れた最大値の位置を返す。profile は価格の昇順
-        # なので、同点なら価格の低いほうになる。
-        poc_row = profile.loc[profile["VolumeSum"].idxmax()]
-        poc_bin: pd.Interval = poc_row["PriceBin"]
-        poc_mid_price = float((poc_bin.left + poc_bin.right) / 2.0)
+        出来高が 0 の帯も残す。「この価格帯は誰も売買していない」ことは
+        情報なので、詰めてしまうと隣の帯とつながって見える。
+        """
+        if n_bins < 1:
+            raise ValueError(f"n_bins は 1 以上である必要があります: {n_bins!r}")
 
-        return profile, poc_mid_price
+        prices = d[COL_CLOSE].to_numpy(dtype=float)
+        lo, hi = float(prices.min()), float(prices.max())
+        if hi <= lo:
+            # 全部同じ値。1本の帯にまとめる。等分しようがない。
+            width = max(lo * 1e-9, 1e-9)
+            return pd.DataFrame({
+                "PriceBin": [pd.Interval(lo, lo + width, closed="left")],
+                "VolumeSum": [float(d[COL_VOLUME].sum())],
+            })
+
+        width = (hi - lo) / n_bins
+        idx = np.floor((prices - lo) / width).astype(np.int64)
+        # 最大値はちょうど右端に来るので、最後の帯に入れる
+        idx = np.clip(idx, 0, n_bins - 1)
+
+        sums = np.zeros(n_bins, dtype=float)
+        np.add.at(sums, idx, d[COL_VOLUME].to_numpy(dtype=float))
+
+        edges = lo + width * np.arange(n_bins + 1)
+        return pd.DataFrame({
+            "PriceBin": [pd.Interval(float(edges[i]), float(edges[i + 1]), closed="left")
+                         for i in range(n_bins)],
+            "VolumeSum": sums,
+        })
 
     @staticmethod
     def poc_interval(profile: pd.DataFrame) -> pd.Interval:
@@ -670,8 +844,18 @@ class VolumeProfileDiagnoser:
         if price < left:
             return Diagnosis(REGIME_C, "POC を下抜け", price, poc_bin, trend)
 
+        lower = right * (1.0 + cfg.lower_band)
         upper = right * (1.0 + cfg.upper_band)
-        if right < price <= upper:
+
+        if right < price < lower:
+            # POC を抜けたばかりで、まだ引き付けられていない。
+            # プロンプト版の「すぐ上（+1%〜+5%）」の下限より内側。
+            return Diagnosis(
+                REGIME_A, f"POC の上だが +{cfg.lower_band:.0%} に届かない",
+                price, poc_bin, trend,
+            )
+
+        if lower <= price <= upper:
             if trend == TREND_DECREASING:
                 return Diagnosis(REGIME_B, "POC の上 + 需給が軽い", price, poc_bin, trend)
             return Diagnosis(
@@ -715,6 +899,8 @@ class Verdict:
     code: str
     diagnosis: Diagnosis
     poc_mid_price: float
+    sector17: str | None = None
+    sector_stress: float | None = None
 
     @property
     def regime(self) -> str:
@@ -723,6 +909,29 @@ class Verdict:
     @property
     def action(self) -> str:
         return self.diagnosis.action
+
+    def as_row(self) -> dict:
+        d = self.diagnosis
+        # 診断できなかった銘柄は POC が [0, 0] で入っている。ここで
+        # そのまま割ると ZeroDivisionError で表全体が作れなくなる
+        # ── 1銘柄の欠損で、他の何百銘柄の出力まで消える。
+        right = float(d.poc_bin.right)
+        distance = (d.current_price / right - 1.0) if right > 0 else float("nan")
+        return {
+            "Code": self.code,
+            "Sector17Code": self.sector17,
+            "SectorMarginStress": self.sector_stress,
+            "Regime": d.regime,
+            "Action": d.action,
+            "Label": d.label,
+            "Reason": d.reason,
+            "CurrentPrice": d.current_price,
+            "POCLow": float(d.poc_bin.left),
+            "POCHigh": float(d.poc_bin.right),
+            "POCMidPrice": self.poc_mid_price,
+            "DistanceFromPOC": distance,
+            "MarginTrend": d.margin_trend,
+        }
 
 
 @dataclass
@@ -738,6 +947,13 @@ class ScreenResult:
     avoid: list[Verdict] = field(default_factory=list)
     watch: list[Verdict] = field(default_factory=list)
 
+    # run() で埋まる。screen() だけを使ったときは空のまま。
+    as_of: pd.Timestamp | None = None
+    top_sectors: list[str] = field(default_factory=list)
+    foreign_streak: int | None = None
+    gate_open: bool = True
+    note: str = ""
+
     @property
     def buy_codes(self) -> list[str]:
         return [v.code for v in self.buy]
@@ -746,19 +962,197 @@ class ScreenResult:
     def avoid_codes(self) -> list[str]:
         return [v.code for v in self.avoid]
 
+    def to_frame(self, which: str = "buy") -> pd.DataFrame:
+        """買い推奨／厳禁／様子見を表にする。自動出力用。"""
+        lists = {"buy": self.buy, "avoid": self.avoid, "watch": self.watch}
+        if which == "all":
+            rows = self.buy + self.avoid + self.watch
+        elif which in lists:
+            rows = lists[which]
+        else:
+            raise ValueError(f"which は buy / avoid / watch / all: {which!r}")
+        cols = ["Code", "Sector17Code", "SectorMarginStress", "Regime", "Action",
+                "Label", "Reason", "CurrentPrice", "POCLow", "POCHigh",
+                "POCMidPrice", "DistanceFromPOC", "MarginTrend"]
+        if not rows:
+            return pd.DataFrame(columns=cols)
+        out = pd.DataFrame([v.as_row() for v in rows])
+        return out[cols].sort_values(
+            ["SectorMarginStress", "DistanceFromPOC"], na_position="last"
+        ).reset_index(drop=True)
+
+    def summary(self) -> str:
+        """人が読む1画面ぶん。CLI が標準出力に出すもの。"""
+        when = f"{self.as_of:%Y-%m-%d}" if self.as_of is not None else "―"
+        lines = [f"判断日 {when}"]
+        if self.foreign_streak is not None:
+            lines.append(f"海外投資家の連続買い越し  {self.foreign_streak} 週")
+        lines.append(f"Layer 2 ゲート  {'開' if self.gate_open else '閉'}")
+        lines.append(f"Layer 1-2 上位セクター  {', '.join(self.top_sectors) or '（なし）'}")
+        if self.note:
+            lines.append(f"注記  {self.note}")
+        lines.append("")
+        lines.append(f"買い推奨（診断B） {len(self.buy)} 件"
+                     f" / 厳禁（診断C） {len(self.avoid)} 件"
+                     f" / 様子見（診断A） {len(self.watch)} 件")
+        return "\n".join(lines)
+
 
 class DemandFlowPipeline:
-    """§3.2 の診断を銘柄群に当てて、買い推奨／厳禁に振り分ける。"""
+    """3レイヤーを1本に連動させる（プロンプト版 §2）。
 
-    def __init__(self, diagnoser: VolumeProfileDiagnoser | None = None) -> None:
+    独立したインジケーターを3つ作るのではなく、段階的に絞り込む。
+
+        Layer 1  業種別の信用需給ストレス       全業種 → 上位N業種
+        Layer 2  海外投資家の3週連続買い越し     ゲート（閉じたら全部落とす）
+        Layer 3  価格帯別出来高と3段階診断       上位業種の銘柄だけを診断
+
+    Layer 3 に渡るのは Layer 1-2 を通った業種の銘柄だけである。ここを
+    切ると「強いセクターの土俵に立つ」が効かなくなり、全銘柄から診断B を
+    拾うだけの別物になる。
+    """
+
+    def __init__(
+        self,
+        diagnoser: VolumeProfileDiagnoser | None = None,
+        analyzer: SectorMomentumAnalyzer | None = None,
+    ) -> None:
         self.diagnoser = diagnoser or VolumeProfileDiagnoser()
+        self.analyzer = analyzer or SectorMomentumAnalyzer()
+
+    # -- 3レイヤーを通す ----------------------------------------------------
+
+    def run(
+        self,
+        prices: pd.DataFrame,
+        margins: pd.DataFrame,
+        info: pd.DataFrame,
+        trading_flow: pd.DataFrame | None = None,
+        as_of: pd.Timestamp | str | None = None,
+        bin_size: float | None = 100.0,
+        n_bins: int | None = None,
+        lookback: int = 250,
+        weighting: str = "mktcap",
+        max_stocks_per_sector: int | None = None,
+    ) -> ScreenResult:
+        """Layer 1 → 2 → 3 を通して、買い推奨リストを返す。
+
+        Parameters
+        ----------
+        prices, margins, info
+            load_jquants_frames が返すもの。
+        trading_flow
+            [Date, Section, NetBuyingAmount]。None なら Layer 2 は
+            「確認できない」＝ ゲートを閉じる（Fail-Safe）。
+            通したくなければ TopSectorConfig(foreign_gate=False) を使う。
+        as_of
+            判断日。None なら prices の最終日。
+        bin_size / n_bins
+            価格帯の刻み方。どちらか一方。
+        lookback
+            価格帯別出来高を測る営業日数。プロンプト版は「過去1〜2年」
+            なので 250（1年）〜500（2年）。
+        max_stocks_per_sector
+            1業種あたり何銘柄まで診断するか。None なら全部。
+            時価総額の大きい順に採る。
+        """
+        pressure = self.analyzer.calculate_margin_pressure(prices, margins)
+        stress = self.analyzer.aggregate_sector_stress(pressure, info, weighting=weighting)
+
+        when = pd.Timestamp(as_of) if as_of is not None else _to_ns(prices[COL_DATE]).max()
+
+        flow = trading_flow if trading_flow is not None else pd.DataFrame(
+            columns=[COL_DATE, COL_SECTION, COL_NET_BUY]
+        )
+        streak = self.analyzer.foreign_flow_streak(flow, when)
+        top = self.analyzer.filter_top_sectors(stress, flow, as_of=when)
+
+        result = ScreenResult(as_of=when, top_sectors=top, foreign_streak=streak,
+                              gate_open=bool(top))
+        if not top:
+            cfg = self.analyzer.sector_config
+            if cfg.foreign_gate:
+                result.note = (
+                    f"Layer 2 のゲートが閉じています"
+                    f"（海外投資家の連続買い越し {streak} 週 <"
+                    f" 必要 {cfg.foreign_consecutive_weeks} 週、"
+                    f" または公表済みデータ不足）。診断は行いません。"
+                )
+            else:
+                result.note = "Layer 1 が候補を出しませんでした。"
+            return result
+
+        stress_at = (stress[stress[COL_DATE] <= when]
+                     .sort_values(COL_DATE)
+                     .drop_duplicates(COL_SECTOR17, keep="last")
+                     .set_index(COL_SECTOR17)[COL_STRESS])
+
+        targets = self._stocks_in_sectors(info, top, when, max_stocks_per_sector)
+        sector_of = dict(zip(targets[COL_CODE], targets[COL_SECTOR17]))
+
+        px = prices[prices[COL_CODE].astype(str).isin(sector_of)]
+        mg = margins[margins[COL_CODE].astype(str).isin(sector_of)]
+
+        by_code = {c: g for c, g in px.groupby(px[COL_CODE].astype(str))}
+        balances = {
+            c: g.sort_values(COL_DATE)[COL_MARGIN_BUY]
+            for c, g in mg.groupby(mg[COL_CODE].astype(str))
+        }
+
+        screened = self.screen(
+            targets=by_code, margin_balances=balances,
+            bin_size=bin_size, n_bins=n_bins, lookback=lookback, as_of=when,
+        )
+        for bucket in ("buy", "avoid", "watch"):
+            enriched = [
+                Verdict(v.code, v.diagnosis, v.poc_mid_price,
+                        sector17=sector_of.get(v.code),
+                        sector_stress=float(stress_at.get(sector_of.get(v.code), np.nan)))
+                for v in getattr(screened, bucket)
+            ]
+            setattr(result, bucket, enriched)
+        return result
+
+    @staticmethod
+    def _stocks_in_sectors(
+        info: pd.DataFrame,
+        sectors: Sequence[str],
+        when: pd.Timestamp,
+        max_per_sector: int | None,
+    ) -> pd.DataFrame:
+        """判断日時点で対象業種に属する銘柄を返す。
+
+        業種は動くので、判断日時点のものを使う。今の業種で遡ると、
+        当時は別の業種だった銘柄を混ぜることになる。
+        """
+        f = info.copy()
+        f[COL_CODE] = f[COL_CODE].astype(str)
+        f[COL_SECTOR17] = f[COL_SECTOR17].astype(str)
+        if COL_DATE in f.columns:
+            f[COL_DATE] = _to_ns(f[COL_DATE])
+            f = (f[f[COL_DATE] <= when]
+                 .sort_values(COL_DATE)
+                 .drop_duplicates(COL_CODE, keep="last"))
+        else:
+            f = f.drop_duplicates(COL_CODE, keep="last")
+
+        f = f[f[COL_SECTOR17].isin(list(sectors))]
+        if max_per_sector is not None and COL_MKTCAP in f.columns:
+            f = (f.sort_values(COL_MKTCAP, ascending=False)
+                  .groupby(COL_SECTOR17, sort=False)
+                  .head(max_per_sector))
+        return f
+
+    # -- Layer 3 だけ -------------------------------------------------------
 
     def screen(
         self,
         targets: Mapping[str, pd.DataFrame],
         margin_balances: Mapping[str, pd.Series] | None = None,
-        bin_size: float = 100.0,
+        bin_size: float | None = 100.0,
+        n_bins: int | None = None,
         lookback: int = 250,
+        as_of: pd.Timestamp | str | None = None,
     ) -> ScreenResult:
         """銘柄ごとに診断して振り分ける。
 
@@ -770,28 +1164,48 @@ class DemandFlowPipeline:
         margin_balances
             {Code: 信用買い残高の時系列}。無い銘柄は 'UNKNOWN' 扱い
             ＝ 診断B にはならない。
-        bin_size
-            価格帯の幅（円）。
+        bin_size / n_bins
+            価格帯の刻み方。どちらか一方。
         lookback
             価格帯別出来高を測る営業日数。
+        as_of
+            判断日。渡すと、その日までの行だけを使う。None なら表の末尾。
 
-        現在値は、渡された表の最後の AdjustmentClose を使う。
+        現在値は、切り取ったあとの最後の AdjustmentClose を使う。
         Date 列があればそれで並べ替えてから採る。無ければ行の順を信じる。
+
+        診断できない銘柄（有効な行が無い、価格が全部欠けている等）は
+        黙って飛ばさず、様子見に入れて理由を残す。落とすと、その銘柄が
+        「診断Aだった」のか「見ていない」のか出力から分からなくなる。
         """
         margin_balances = margin_balances or {}
         result = ScreenResult()
+        when = pd.Timestamp(as_of) if as_of is not None else None
 
         for code, df in targets.items():
             _require_columns(df, [COL_CLOSE, COL_VOLUME], f"screen(targets[{code!r}])")
             d = df.copy()
             if COL_DATE in d.columns:
+                d[COL_DATE] = _to_ns(d[COL_DATE])
+                if when is not None:
+                    d = d[d[COL_DATE] <= when]
                 d = d.sort_values(COL_DATE)
             d = d.tail(lookback)
 
-            profile, poc_mid = self.diagnoser.calculate_profile(d, bin_size)
-            poc_bin = VolumeProfileDiagnoser.poc_interval(profile)
-
-            current_price = float(d[COL_CLOSE].dropna().iloc[-1])
+            try:
+                profile, poc_mid = self.diagnoser.calculate_profile(
+                    d, bin_size=bin_size, n_bins=n_bins)
+                poc_bin = VolumeProfileDiagnoser.poc_interval(profile)
+                current_price = float(d[COL_CLOSE].dropna().iloc[-1])
+            except (ValueError, IndexError) as exc:
+                result.watch.append(Verdict(
+                    code=str(code),
+                    diagnosis=Diagnosis(
+                        REGIME_A, f"診断できません: {exc}", float("nan"),
+                        pd.Interval(0.0, 0.0, closed="left"), TREND_UNKNOWN),
+                    poc_mid_price=float("nan"),
+                ))
+                continue
             trend = self.diagnoser.classify_margin_trend(
                 margin_balances.get(code, pd.Series(dtype=float))
             )
@@ -953,3 +1367,132 @@ def load_jquants_frames(
         "margins": from_jquants_margins(mg),
         "info": from_jquants_info(master, q),
     }
+
+
+# ---------------------------------------------------------------------------
+# 自動出力（プロンプト版 §4-2）
+#
+#   python python/demand_flow.py screen --root data/jquants
+#
+# 毎週／毎日これを回して、買い推奨リストを CSV に落とす。
+# Actions に載せるなら jquants-fetch.yml の「業種別パネルと CSV を作る」の
+# 後ろに1ステップ足せばよい（投資部門別情報の取得口ができてから）。
+# ---------------------------------------------------------------------------
+
+def screen_from_disk(
+    root: str | Path,
+    years: Iterable[int] | None = None,
+    trading_flow_csv: str | Path | None = None,
+    as_of: str | None = None,
+    bin_size: float | None = 100.0,
+    n_bins: int | None = None,
+    lookback: int = 250,
+    top_n: int = 3,
+    weighting: str = "mktcap",
+    max_stocks_per_sector: int | None = None,
+    consecutive_weeks: int = 3,
+    no_gate: bool = False,
+) -> ScreenResult:
+    """data/jquants/ を読んで3レイヤーを通す。
+
+    trading_flow_csv
+        [Date, Section, NetBuyingAmount] の CSV。投資部門別情報の
+        取得口がまだ無いので、当面は外から渡す。無ければ Layer 2 は
+        「確認できない」＝ ゲートを閉じる。--no-gate で外せる。
+    """
+    if years is None:
+        this = pd.Timestamp.today().year
+        # 価格帯別出来高に lookback 日、平常時に1年。2年ぶん読めば足りる。
+        years = [this - 1, this]
+
+    frames = load_jquants_frames(root, years)
+
+    flow = None
+    if trading_flow_csv is not None:
+        flow = pd.read_csv(trading_flow_csv)
+        _require_columns(flow, [COL_DATE, COL_SECTION, COL_NET_BUY],
+                         f"screen_from_disk({trading_flow_csv})")
+
+    pipeline = DemandFlowPipeline(
+        analyzer=SectorMomentumAnalyzer(
+            sector_config=TopSectorConfig(
+                top_n=top_n,
+                foreign_gate=not no_gate,
+                foreign_consecutive_weeks=consecutive_weeks,
+            )
+        )
+    )
+    return pipeline.run(
+        frames["prices"], frames["margins"], frames["info"], flow,
+        as_of=as_of, bin_size=bin_size, n_bins=n_bins, lookback=lookback,
+        weighting=weighting, max_stocks_per_sector=max_stocks_per_sector,
+    )
+
+
+def main(argv=None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="需給フロー投資システム")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sc = sub.add_parser("screen", help="3レイヤーを通して買い推奨リストを出す")
+    sc.add_argument("--root", default="data/jquants")
+    sc.add_argument("--years", type=int, nargs="*", default=None)
+    sc.add_argument("--flow", default=None,
+                    help="投資部門別情報の CSV [Date, Section, NetBuyingAmount]")
+    sc.add_argument("--as-of", default=None)
+    sc.add_argument("--bin-size", type=float, default=100.0)
+    sc.add_argument("--n-bins", type=int, default=None,
+                    help="価格レンジの分割数。--bin-size と排他")
+    sc.add_argument("--lookback", type=int, default=250,
+                    help="価格帯別出来高を測る営業日数（1年=250、2年=500）")
+    sc.add_argument("--top-n", type=int, default=3)
+    sc.add_argument("--weighting", choices=["mktcap", "equal"], default="mktcap")
+    sc.add_argument("--max-per-sector", type=int, default=None)
+    sc.add_argument("--weeks", type=int, default=3,
+                    help="海外投資家の連続買い越し週数")
+    sc.add_argument("--no-gate", action="store_true",
+                    help="Layer 2 のゲートを外す（フローが無いとき用）")
+    sc.add_argument("--out", default=None, help="買い推奨リストの CSV 出力先")
+    sc.add_argument("--out-all", default=None, help="全診断の CSV 出力先")
+
+    args = ap.parse_args(argv)
+
+    bin_size = None if args.n_bins is not None else args.bin_size
+    result = screen_from_disk(
+        root=args.root, years=args.years, trading_flow_csv=args.flow,
+        as_of=args.as_of, bin_size=bin_size, n_bins=args.n_bins,
+        lookback=args.lookback, top_n=args.top_n, weighting=args.weighting,
+        max_stocks_per_sector=args.max_per_sector,
+        consecutive_weeks=args.weeks, no_gate=args.no_gate,
+    )
+
+    buy = result.to_frame("buy")
+
+    # 書き出しを先にする。表示を先にすると、head に繋いだときに
+    # BrokenPipe でここまで来ず、CSV が書かれないまま終わる。
+    written = []
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        buy.to_csv(args.out, index=False)
+        written.append(f"買い推奨リスト: {args.out}")
+    if args.out_all:
+        Path(args.out_all).parent.mkdir(parents=True, exist_ok=True)
+        result.to_frame("all").to_csv(args.out_all, index=False)
+        written.append(f"全診断: {args.out_all}")
+
+    try:
+        print(result.summary())
+        for line in written:
+            print(line)
+        if len(buy):
+            print()
+            print(buy.to_string(index=False))
+    except BrokenPipeError:
+        pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
