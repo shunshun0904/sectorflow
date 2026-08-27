@@ -530,12 +530,69 @@ CSV の形は 1列目に日付、2列目以降に業種、値は日次の売買�
 
 ---
 
+## 需給フロー投資システム
+
+`python/demand_flow.py`。仕様書は `docs/demand_flow_spec.md`（プロンプト版と
+SDD 版の2つ、および実装側の注記）。矢印の頁（flow.html）とは別のもので、
+推定も検定もしない。
+
+3レイヤーを1本に通して、銘柄を段階的に絞り込む。
+
+```
+全業種 ─(Layer 1: 信用需給ストレスで上位N業種)─→ 上位業種
+       ─(Layer 2: 海外投資家の3週連続買い越し)─→ ゲート開／閉
+       ─(Layer 3: 価格帯別出来高と3段階診断)───→ 買い推奨リスト
+```
+
+```bash
+python python/demand_flow.py screen --root data/jquants --out buy.csv
+python python/demand_flow_backtest.py --root data/jquants --years 2016 2026 --no-gate
+```
+
+木曜 22:00 JST に Actions が回して、`data/jquants/processed/` に
+`demand_flow_buy.csv` と `demand_flow_all.csv` を置く。
+
+### ★ これは「儲けを増やす道具」ではない
+
+10年（466判断日・284,318件）のバックテストで測った結果:
+
+```
+リターンの上乗せ   3ヶ月・6ヶ月では差があるとは言えない
+                   平均はむしろ低い（6ヶ月で B +2.84% / A +3.99%）
+
+下振れ             -20% 以下になった割合が、3期間すべてで B < A < C
+                   6ヶ月で B 8.76% / A 11.36% / C 13.32%
+                   年ごとに見て 9/10 年で B が「B以外」より低い
+                   2020年（コロナ）を除いても順序はそのまま
+```
+
+**エントリーの失敗を減らす道具であって、リターンが上がることは確認できて
+いない。** 詳しくは `docs/demand_flow_spec.md` の C.9。
+
+### まだ繋がっていないもの
+
+Layer 2（投資部門別売買状況）の取得口が無い。エンドポイントのパスが
+V2 で未確認のため、`probe --dataset investor_type` で当てるところから。
+繋がるまでゲートは閉じたままで、買い推奨は0件になる（Fail-Safe）。
+`--flow <CSV>` で外から渡せば動く。
+
+---
+
 ## 検証
 
 ```bash
-npm test              # 恒等式 + 取得層
+npm test              # 恒等式 + 取得層 + 需給フロー（135件）
 npm run test:page     # ブラウザの通し検査（playwright が要る）
 ```
+
+内訳:
+
+| | 何を見ているか |
+|---|---|
+| `test/engine-check.js` | 固定行列に対する恒等式（下記） |
+| `test/fetch-check.py` | as-of 結合、probe の表、取得ワークフローの形 |
+| `test/test_demand_flow.py` | 需給フロー投資システム 109件 |
+| `test/test_demand_flow_backtest.py` | バックテスト 26件 |
 
 ### 何を確かめていて、何を確かめていないか
 
