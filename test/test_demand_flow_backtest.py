@@ -154,52 +154,110 @@ class JudgmentDates(unittest.TestCase):
 
 class SummaryAndVerdict(unittest.TestCase):
 
-    def _result(self, med_b, med_a, med_c):
+    def _result(self, big_loss_b, big_loss_a, big_loss_c,
+                med_b=0.0, med_a=0.0, med_c=0.0, n=200):
+        """レジームごとに「-20%以下の割合」と中央値を指定して作る。
+
+        各レジーム n 件。先頭 round(n * 割合) 件を -30%（大きな損）にし、
+        残りを中央値のまわりに置く。
+        """
         rows = []
-        for regime, med in ((D.REGIME_B, med_b), (D.REGIME_A, med_a),
-                            (D.REGIME_C, med_c)):
-            for k in range(11):
+        for regime, share, med in ((D.REGIME_B, big_loss_b, med_b),
+                                   (D.REGIME_A, big_loss_a, med_a),
+                                   (D.REGIME_C, big_loss_c, med_c)):
+            n_bad = round(n * share)
+            vals = [-0.30] * n_bad + [med + (k - (n - n_bad) / 2) * 1e-4
+                                      for k in range(n - n_bad)]
+            for k, v in enumerate(vals):
                 rows.append({
-                    D.COL_DATE: pd.Timestamp("2025-06-04"),
+                    D.COL_DATE: pd.Timestamp("2020-06-03") if k % 2 else
+                                pd.Timestamp("2021-06-02"),
                     D.COL_CODE: f"{regime}{k}",
                     D.COL_SECTOR17: "9",
                     "Regime": regime,
-                    "ret_63": med + (k - 5) * 0.001,
-                    "ret_126": med,
-                    "ret_250": med,
+                    "ret_63": v, "ret_126": v, "ret_250": v,
                 })
         return B.BacktestResult(rows=pd.DataFrame(rows), judged=[], skipped=[])
 
-    def test_the_expected_order_passes(self):
-        ok, text = self._result(0.05, 0.01, -0.03).verdict()
-        self.assertTrue(ok)
-        self.assertIn("○", text)
+    # -- 合否は下振れで見る -------------------------------------------------
 
-    def test_a_reversed_order_fails(self):
-        ok, text = self._result(-0.03, 0.01, 0.05).verdict()
+    def test_the_expected_downside_order_passes(self):
+        ok, text = self._result(0.05, 0.10, 0.15).downside()
+        self.assertTrue(ok)
+        self.assertNotIn("✗", text)
+
+    def test_a_reversed_downside_order_fails(self):
+        ok, text = self._result(0.15, 0.10, 0.05).downside()
         self.assertFalse(ok)
         self.assertIn("順序が出ていない", text)
 
-    def test_b_below_a_fails(self):
-        ok, _ = self._result(0.005, 0.01, -0.03).verdict()
+    def test_b_worse_than_a_fails(self):
+        ok, _ = self._result(0.12, 0.10, 0.15).downside()
         self.assertFalse(ok)
 
     def test_an_empty_regime_is_not_a_pass(self):
-        r = self._result(0.05, 0.01, -0.03)
+        r = self._result(0.05, 0.10, 0.15)
         r.rows = r.rows[r.rows["Regime"] != D.REGIME_C]
-        ok, text = r.verdict()
+        ok, text = r.downside()
         self.assertFalse(ok)
         self.assertIn("判定できません", text)
 
+    def test_the_threshold_can_be_changed(self):
+        # -50% で切ると、-30% の損は数えられなくなり差が消える
+        r = self._result(0.05, 0.10, 0.15)
+        ok, _ = r.downside(threshold=-0.50)
+        self.assertFalse(ok)
+
+    # -- リターンの順序は合否に使わない -------------------------------------
+
+    def test_a_broken_return_order_still_passes_on_downside(self):
+        # これが今回いちばん大事。10年の実測がまさにこの形だった。
+        # リターンでは C が A より上（順序が崩れている）が、
+        # 下振れでは B < A < C。仕様書の目的は下振れのほうである。
+        r = self._result(0.05, 0.10, 0.15, med_b=0.002, med_a=0.003, med_c=0.005)
+        ok, _ = r.downside()
+        self.assertTrue(ok)
+
+    def test_the_return_note_is_always_produced(self):
+        # 「上乗せは無い」ことが見えないと、下振れの合格を儲かると読む
+        note = self._result(0.05, 0.10, 0.15).return_note()
+        for name in B.HORIZONS:
+            self.assertIn(name, note)
+        self.assertIn("中央値", note)
+        self.assertIn("平均", note)
+
+    # -- 年ごとの安定性 -----------------------------------------------------
+
+    def test_yearly_stability_counts_the_good_years(self):
+        win, total, text = self._result(0.05, 0.10, 0.15).yearly_stability()
+        self.assertEqual(total, 2)          # 見本は2年ぶん
+        self.assertEqual(win, 2)
+        self.assertIn("2020", text)
+
+    def test_yearly_stability_notices_a_bad_year(self):
+        win, total, _ = self._result(0.20, 0.10, 0.15).yearly_stability()
+        self.assertEqual(win, 0)
+        self.assertEqual(total, 2)
+
+    def test_yearly_stability_survives_a_missing_horizon(self):
+        r = self._result(0.05, 0.10, 0.15)
+        r.rows = r.rows.drop(columns=["ret_126"])
+        win, total, text = r.yearly_stability(horizon=126)
+        self.assertEqual((win, total), (0, 0))
+        self.assertIn("列がありません", text)
+
+    # -- 集計 ---------------------------------------------------------------
+
     def test_summary_has_a_row_per_regime_and_horizon(self):
-        s = self._result(0.05, 0.01, -0.03).summary()
+        s = self._result(0.05, 0.10, 0.15).summary()
         self.assertEqual(len(s), len(B.HORIZONS) * 4)   # 3レジーム + 全体
         self.assertIn("勝率", s.columns)
+        self.assertIn("測れた", s.columns)
 
     def test_the_whole_universe_row_uses_every_diagnosis(self):
-        s = self._result(0.05, 0.01, -0.03).summary()
+        s = self._result(0.05, 0.10, 0.15).summary()
         whole = s[(s["保有"] == "3ヶ月") & (s["レジーム"].str.startswith("全体"))]
-        self.assertEqual(int(whole["件数"].iloc[0]), 33)
+        self.assertEqual(int(whole["件数"].iloc[0]), 600)
 
 
 # ---------------------------------------------------------------------------

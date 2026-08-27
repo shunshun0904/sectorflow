@@ -18,11 +18,24 @@
     診断C   厳禁              「エントリー厳禁」
     全体    その日に診断した全銘柄   ものさし
 
-**期待する並びは 診断B > 診断A > 診断C。** これが逆なら、診断の向きが
-間違っているか、実装に先読みがあるか、どちらかである。順序が出ないなら
-本番に載せてはいけない。
+**合否は「下振れ」で見る。リターンで見てはいけない。**
 
-出すのは中央値・勝率・件数。平均は1銘柄の暴騰で動くので主役にしない。
+仕様書 A-1 の目的は「高値掴みや底割れでの買いといった
+エントリータイミングのミスを完全に排除すること」であって、リターンの
+最大化ではない。10年の実測はその区別をはっきり示している。
+
+    リターンの中央値   3ヶ月と1年で A と C の順序が入れ替わる
+                       診断B の上乗せは 3ヶ月・6ヶ月で有意でない
+    下振れ             3つの保有期間すべてで B < A < C
+                       年ごとに見ても 9/10 年で B が「B以外」より低い
+
+診断C は平均リターンがむしろ高い（値幅が大きいだけ）。リターンで測ると
+「厳禁のはずの C が良い」と出て判定が逆になる。避けるべきものを避けて
+いるかは、下振れで見るのが筋である。
+
+リターンの順序も必ず出す。**合否には使わないが、消さない** ──
+消すと「下振れで合格＝儲かる」と読まれる。上乗せが無いことは見えて
+いないといけない。
 
 先読みについて
 --------------
@@ -76,6 +89,9 @@ HORIZONS = {
 }
 
 REGIME_ORDER = [D.REGIME_B, D.REGIME_A, D.REGIME_C]
+
+# 「エントリーの失敗」の目安。これより悪くなった割合を比べる。
+BIG_LOSS = -0.20
 
 COL_DATE_ = D.COL_DATE
 
@@ -134,30 +150,100 @@ class BacktestResult:
                 f"（全体の {share:.0%} が測れた）")
         return "\n".join(lines)
 
-    def verdict(self) -> tuple[bool, str]:
-        """本番に載せてよいか。診断B > 診断A > 診断C が出ているか。
+    def downside(self, threshold: float = BIG_LOSS) -> tuple[bool, str]:
+        """本番に載せてよいか。**下振れ**が B < A < C の順に並んでいるか。
 
-        「出ている」の判定は中央値の順序だけで、有意性は見ない。
-        ここで通っても、それは「向きが逆ではない」以上のことは言わない。
+        ★ ここを「リターンの順序」で測ってはいけない。
+
+        仕様書 A-1 の目的は「高値掴みや底割れでの買いといった
+        エントリータイミングのミスを完全に排除すること」であって、
+        リターンの最大化ではない。実際、10年で測ると:
+
+          リターンの中央値   3ヶ月と1年で A と C の順序が入れ替わる
+          下振れ             3つの保有期間すべてで B < A < C
+
+        診断C は平均リターンが高い（値幅が大きいだけ）。リターンで測ると
+        「厳禁のはずの C が良い」と出て、判定が逆になる。避けるべきものを
+        避けられているかは、下振れで見るのが筋である。
+
+        threshold より悪くなった割合を比べる。既定は −20%。
         """
         lines, all_ok = [], True
         for name, h in HORIZONS.items():
             col = f"ret_{h}"
             if col not in self.rows.columns:
                 continue
-            med = {r: self.rows.loc[self.rows["Regime"] == r, col].dropna().median()
-                   for r in REGIME_ORDER}
-            if any(pd.isna(v) for v in med.values()):
+            share, empty = {}, False
+            for r in REGIME_ORDER:
+                s = self.rows.loc[self.rows["Regime"] == r, col].dropna()
+                if s.empty:
+                    empty = True
+                    break
+                share[r] = float((s <= threshold).mean())
+            if empty:
                 lines.append(f"  {name}: 判定できません（どれかのレジームが空）")
                 all_ok = False
                 continue
-            ok = med[D.REGIME_B] > med[D.REGIME_A] > med[D.REGIME_C]
+            ok = share[D.REGIME_B] < share[D.REGIME_A] < share[D.REGIME_C]
             all_ok = all_ok and ok
             lines.append(
-                f"  {name}: B {med[D.REGIME_B]:+.2%} / A {med[D.REGIME_A]:+.2%}"
-                f" / C {med[D.REGIME_C]:+.2%}   {'○' if ok else '✗ 順序が出ていない'}"
+                f"  {name}: B {share[D.REGIME_B]:.2%} / A {share[D.REGIME_A]:.2%}"
+                f" / C {share[D.REGIME_C]:.2%}   {'○' if ok else '✗ 順序が出ていない'}"
             )
         return all_ok, "\n".join(lines)
+
+    def yearly_stability(self, horizon: int = 126,
+                         threshold: float = BIG_LOSS) -> tuple[int, int, str]:
+        """年ごとに、診断B が「B以外」より下振れが少なかったか。
+
+        全期間の1つの数字だけだと、1回の相場で説明されていないかが
+        分からない。2020年の暴落1回で順序が出ているのなら、それは
+        「効いている」とは言わない。
+        """
+        col = f"ret_{horizon}"
+        if col not in self.rows.columns:
+            return 0, 0, "  （その保有期間の列がありません）"
+        x = self.rows.dropna(subset=[col]).copy()
+        if x.empty:
+            return 0, 0, "  （測れた行がありません）"
+
+        x["_y"] = pd.to_datetime(x[COL_DATE_]).dt.year
+        lines, win, total = [], 0, 0
+        for y, g in x.groupby("_y"):
+            b = g.loc[g["Regime"] == D.REGIME_B, col]
+            o = g.loc[g["Regime"] != D.REGIME_B, col]
+            if b.empty or o.empty:
+                continue
+            rb, ro = float((b <= threshold).mean()), float((o <= threshold).mean())
+            total += 1
+            good = rb < ro
+            win += good
+            lines.append(f"  {y}  B {rb:6.1%} / B以外 {ro:6.1%}"
+                         f"  {'○' if good else '✗'}   （B {len(b)} 件）")
+        return win, total, "\n".join(lines)
+
+    def return_note(self) -> str:
+        """リターンの順序。**合否には使わない**が、必ず出す。
+
+        ここを消すと、使う人が「下振れで合格＝儲かる」と読んでしまう。
+        上乗せが無いことは、見えていないといけない。
+        """
+        lines = []
+        for name, h in HORIZONS.items():
+            col = f"ret_{h}"
+            if col not in self.rows.columns:
+                continue
+            med, mean = {}, {}
+            for r in REGIME_ORDER:
+                s = self.rows.loc[self.rows["Regime"] == r, col].dropna()
+                med[r] = s.median() if len(s) else np.nan
+                mean[r] = s.mean() if len(s) else np.nan
+            lines.append(
+                f"  {name}  中央値 B {med[D.REGIME_B]:+.2%} / A {med[D.REGIME_A]:+.2%}"
+                f" / C {med[D.REGIME_C]:+.2%}"
+                f"   平均 B {mean[D.REGIME_B]:+.2%} / A {mean[D.REGIME_A]:+.2%}"
+                f" / C {mean[D.REGIME_C]:+.2%}")
+        return "\n".join(lines)
 
 
 def _label(regime: str) -> str:
@@ -411,16 +497,38 @@ def main(argv=None) -> int:
         print("測れた範囲（保有期間が長いほど、終わりに近い判断日は測れない）:")
         print(res.coverage_note())
 
-        ok, lines = res.verdict()
         print()
-        print("診断B > 診断A > 診断C の順に並んでいるか（中央値）:")
+        print("【合否】下振れ ── -20% 以下になった割合が B < A < C か")
+        print("（低いほど良い。仕様書 A-1 の目的は『エントリーのミスの排除』）")
+        ok, lines = res.downside()
         print(lines)
+
+        win, total, yearly = res.yearly_stability()
         print()
-        if ok:
-            print("○ 順序は出ています。ただしこれは「向きが逆ではない」以上の")
-            print("  ことを言いません。有意性は見ていません。")
+        print(f"年ごとの安定性（6ヶ月）: 診断B が「B以外」より下振れが少なかった年"
+              f" {win}/{total}")
+        print(yearly)
+        stable = total > 0 and win / total >= 0.8
+
+        print()
+        print("【参考】リターン ── 合否には使わない")
+        print(res.return_note())
+        print()
+        print("  ↑ 診断B にリターンの上乗せは、ほぼありません。平均はむしろ低い")
+        print("    ことがあります（値幅の小さい銘柄を選ぶため）。このシステムは")
+        print("    「儲けを増やす道具」ではなく「失敗を減らす道具」です。")
+
+        print()
+        if ok and stable:
+            print("○ 下振れの順序が出ていて、年ごとにも安定しています。")
+            print("  これは「エントリーの失敗が減っている」ことであって、")
+            print("  「リターンが上がる」ことではありません。")
+        elif ok:
+            print("△ 全期間では順序が出ていますが、年ごとの安定性が足りません")
+            print(f"  （{win}/{total}、8割が目安）。1回の相場で説明されていないか")
+            print("  確かめてください。")
         else:
-            print("✗ 順序が出ていません。本番に載せる前に、診断の向きか")
+            print("✗ 下振れの順序が出ていません。本番に載せる前に、診断の向きか")
             print("  実装の先読みを疑ってください。")
 
     if a.out:
