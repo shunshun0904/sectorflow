@@ -1011,6 +1011,37 @@ class ScreenResult:
         return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class Layer1Cache:
+    """Layer 1 の計算結果。判断日には依存しない。
+
+    MarginPressure も SectorMarginStress も、入力の全期間ぶんが一度に
+    出る。判断日ごとに計算し直しても答えは同じなので、バックテストでは
+    一度だけ作って使い回す。
+
+    ★ 使い回してよいのは Layer 1 だけである。Layer 2（フローの連続週数）と
+    Layer 3（POC と信用残の水準）は判断日ごとに違う。ここを混ぜると
+    先読みになる。
+    """
+
+    pressure: pd.DataFrame
+    stress: pd.DataFrame
+    weighting: str
+
+
+def build_layer1(
+    analyzer: "SectorMomentumAnalyzer",
+    prices: pd.DataFrame,
+    margins: pd.DataFrame,
+    info: pd.DataFrame,
+    weighting: str = "mktcap",
+) -> Layer1Cache:
+    """Layer 1 を全期間ぶん計算する。"""
+    pressure = analyzer.calculate_margin_pressure(prices, margins)
+    stress = analyzer.aggregate_sector_stress(pressure, info, weighting=weighting)
+    return Layer1Cache(pressure=pressure, stress=stress, weighting=weighting)
+
+
 class DemandFlowPipeline:
     """3レイヤーを1本に連動させる（プロンプト版 §2）。
 
@@ -1047,6 +1078,7 @@ class DemandFlowPipeline:
         lookback: int = 250,
         weighting: str = "mktcap",
         max_stocks_per_sector: int | None = None,
+        layer1: "Layer1Cache | None" = None,
     ) -> ScreenResult:
         """Layer 1 → 2 → 3 を通して、買い推奨リストを返す。
 
@@ -1068,9 +1100,17 @@ class DemandFlowPipeline:
         max_stocks_per_sector
             1業種あたり何銘柄まで診断するか。None なら全部。
             時価総額の大きい順に採る。
+        layer1
+            Layer 1 の計算結果を使い回す（build_layer1 が作る）。
+            Layer 1 は判断日に依存しない ── 全期間ぶんが一度に出るので、
+            バックテストで判断日ごとに計算し直すのは無駄。
+            10年・週次で 65分 → 31分 になる。
+            None なら毎回計算する（通常運用はこちら）。
         """
-        pressure = self.analyzer.calculate_margin_pressure(prices, margins)
-        stress = self.analyzer.aggregate_sector_stress(pressure, info, weighting=weighting)
+        if layer1 is None:
+            layer1 = build_layer1(self.analyzer, prices, margins, info,
+                                 weighting=weighting)
+        stress = layer1.stress
 
         when = pd.Timestamp(as_of) if as_of is not None else _to_ns(prices[COL_DATE]).max()
 
