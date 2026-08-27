@@ -1966,8 +1966,9 @@ def main(argv=None) -> int:
                          f"選べるのは {'/'.join(SECTION_MARKETS)}")
     sc.add_argument("--date-basis", choices=["published", "week_end"],
                     default="published",
-                    help="フローの Date を公表日にするか集計終了日にするか。"
-                         "公表ラグは自動で合わせる")
+                    help="いつ読めたかを実際の公表日で見るか（published）、"
+                         "集計週+6日で見積もるか（week_end）。"
+                         "Date はどちらでも集計週")
     sc.add_argument("--out", default=None, help="買い推奨リストの CSV 出力先")
     sc.add_argument("--out-all", default=None, help="全診断の CSV 出力先")
 
