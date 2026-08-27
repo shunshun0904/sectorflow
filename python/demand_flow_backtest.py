@@ -422,7 +422,12 @@ def main(argv=None) -> int:
     ap.add_argument("--years", type=int, nargs="+", default=None,
                     help="読む年。2つなら範囲（例: --years 2016 2026）")
     ap.add_argument("--flow", default=None,
-                    help="投資部門別情報の CSV [Date, Section, NetBuyingAmount]")
+                    help="投資部門別情報の CSV [Date, Section, NetBuyingAmount]。"
+                         "省略時は root/raw/investor_type/ を読む")
+    ap.add_argument("--market", default=D.MARKET_ALL_JP,
+                    help=f"投資部門別情報の市場名。既定 {D.MARKET_ALL_JP}")
+    ap.add_argument("--date-basis", choices=["published", "week_end"],
+                    default="published")
     ap.add_argument("--freq", default="W-WED",
                     help="判断日の間隔。既定は毎週水曜（信用残の公表後）")
     ap.add_argument("--start", default=None)
@@ -455,6 +460,18 @@ def main(argv=None) -> int:
         flow = pd.read_csv(a.flow)
         D._require_columns(flow, [D.COL_DATE, D.COL_SECTION, D.COL_NET_BUY],
                            f"backtest({a.flow})")
+        src = a.flow
+    else:
+        flow = D.load_trading_flow(a.root, market=a.market,
+                                   date_basis=a.date_basis)
+        src = f"{a.root}/raw/investor_type（{a.market}/{a.date_basis}）"
+
+    if flow is not None:
+        f = flow[flow[D.COL_SECTION].astype(str) == D.SECTION_FOREIGN]
+        print(f"フロー: {src}")
+        print(f"  海外投資家 {len(f):,} 週"
+              f"  {pd.to_datetime(f[D.COL_DATE]).min():%Y-%m-%d}"
+              f" .. {pd.to_datetime(f[D.COL_DATE]).max():%Y-%m-%d}")
     elif not a.no_gate:
         print("\n注意: フローが無いので Layer 2 のゲートは閉じたままです。")
         print("      Layer 1+3 だけで測るなら --no-gate を付けてください。")

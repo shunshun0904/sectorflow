@@ -114,6 +114,10 @@ COL_SECTOR17 = "Sector17Code"
 COL_MKTCAP = "MarketCapitalization"
 COL_SECTION = "Section"
 COL_NET_BUY = "NetBuyingAmount"
+# その週の数字が実際に読めるようになった日（公表日）。
+# Date（集計週）とは別物。同じ公表日に2週ぶんが載ることがあるので、
+# 公表日を行の識別子にしてはいけない。
+COL_AVAILABLE = "AvailableFrom"
 
 COL_PRESSURE = "MarginPressure"
 COL_MEANVOL = "MeanVolume20D"
@@ -254,6 +258,18 @@ class TopSectorConfig:
     min_foreign_net_buying: float = 0.0
     flow_publication_lag_days: int = 6
     require_flow: bool = True
+
+
+def _flow_available_from(f: pd.DataFrame, lag_days: int) -> pd.Series:
+    """その週の数字がいつから読めたかを返す。
+
+    AvailableFrom（実際の公表日）があればそれを使い、無い行だけ
+    週末 + lag_days で見積もる。実物があるのに見積もりを使う理由は無い。
+    """
+    est = f[COL_DATE] + pd.Timedelta(days=lag_days)
+    if COL_AVAILABLE not in f.columns:
+        return est
+    return _to_ns(f[COL_AVAILABLE]).fillna(est)
 
 
 class SectorMomentumAnalyzer:
@@ -500,8 +516,9 @@ class SectorMomentumAnalyzer:
     ) -> int:
         """判断日の時点で、海外投資家が何週連続で買い越しているかを返す。
 
-        公表済み（Date + flow_publication_lag_days <= when）の週だけを
-        新しいほうから数え、閾値を割った週で止める。
+        公表済みの週だけを新しいほうから数え、閾値を割った週で止める。
+        「公表済み」は AvailableFrom（実際の公表日）で判定し、それが
+        無い行だけ Date + flow_publication_lag_days で見積もる。
 
         週次データが飛んでいても「連続」と数える点は承知しておくこと。
         欠測を挟んで数えないようにするには、呼ぶ側で埋めてから渡す。
@@ -519,7 +536,7 @@ class SectorMomentumAnalyzer:
         if f.empty:
             return 0
 
-        f["_available_from"] = f[COL_DATE] + pd.Timedelta(days=cfg.flow_publication_lag_days)
+        f["_available_from"] = _flow_available_from(f, cfg.flow_publication_lag_days)
         if when is not None:
             f = f[f["_available_from"] <= pd.Timestamp(when)]
         if f.empty:
@@ -569,7 +586,7 @@ class SectorMomentumAnalyzer:
         f = f.dropna(subset=[COL_DATE, COL_NET_BUY])
         if f.empty:
             return f
-        f["_available_from"] = f[COL_DATE] + pd.Timedelta(days=cfg.flow_publication_lag_days)
+        f["_available_from"] = _flow_available_from(f, cfg.flow_publication_lag_days)
         return f[f["_available_from"] <= when].drop_duplicates(COL_DATE, keep="last")
 
 
@@ -1400,13 +1417,24 @@ def from_jquants_info(master: pd.DataFrame, prices: pd.DataFrame,
 #   ここでは換算しない ── 勝手に1000倍すると、実際は円だった場合に
 #   黙って別の答えになる。min_foreign_net_buying を 0 以外にするときだけ効く。
 
+# 集計終了日（週末）。EndDate ではなく EnDate である。
+# **行の識別子は常にこちら。** どの週の需給かを表す。
+JQ_FLOW_WEEK_COLS = ("EnDate", "EndDate", "WeekEnd", "Date")
+
+# 公表日。いつからその週の数字が読めたかを表す。
+#
+# ★ 公表日を Date にしてはいけない。過誤訂正があると、訂正後の2週ぶんが
+#   同じ日にまとめて再公表される（実測: 2024-09-10 に 08-23 週と 08-30 週）。
+#   公表日で行を識別すると、その2週が1行に潰れる。
+JQ_FLOW_PUB_COLS = ("PubDate", "PublishedDate")
+
+# date_basis は「いつ読めたか」をどう決めるかの選択であって、
+# Date に何を入れるかの選択ではない。
+#   published … 実際の公表日を使う（既定。こちらが正確）
+#   week_end  … 公表日を使わず、週末 + flow_publication_lag_days で見積もる
 JQ_FLOW_DATE = {
-    # 公表日。**こちらが既定。**
-    # 週末日 + 推定ラグではなく、実際の公表日が来ているのだから、
-    # そのまま使うほうが正確。使うときは flow_publication_lag_days=0。
-    "published": ("PubDate", "PublishedDate"),
-    # 集計終了日（週末）。EndDate ではなく EnDate である。
-    "week_end":  ("EnDate", "EndDate", "WeekEnd", "Date"),
+    "published": JQ_FLOW_PUB_COLS,
+    "week_end":  (),
 }
 
 # 差引（買 − 売）が1列で来る。Bal 接尾辞。
@@ -1422,6 +1450,27 @@ JQ_FLOW_BUY_SELL = {
     SECTION_INDIVIDUAL: (("IndBuy",), ("IndSell",)),
     SECTION_TRUSTBANK:  (("TrstBnkBuy",), ("TrstBnkSell",)),
 }
+
+# 市場区分の実測値（2016-08-26 〜 2026-08-21 で確認）。
+#
+#   TokyoNagoya   2016-08-26 〜 2026-08-21   東証+名証の全体。通しで途切れない
+#   TSE1st        2016-08-26 〜 2022-04-01 ┐
+#   TSE2nd        2016-08-26 〜 2022-04-01 │ 旧区分。2022-04-04 の
+#   TSEMothers    2016-08-26 〜 2022-04-01 │ 市場区分見直しで終了
+#   TSEJASDAQ     2016-08-26 〜 2022-04-01 ┘
+#   TSEPrime      2022-04-08 〜 2026-08-21 ┐
+#   TSEStandard   2022-04-08 〜 2026-08-21 │ 新区分
+#   TSEGrowth     2022-04-08 〜 2026-08-21 ┘
+#
+# ★ 既定は TokyoNagoya。10年を通して切れないのはこれだけで、
+#   旧区分を選ぶと 2022-04 で系列が終わり、そこから先は
+#   「海外投資家の買い越しが確認できない」＝買い推奨が0件になる。
+#   例外は出ないので気づきにくい。
+#   なお TokyoNagoya は名証を含むぶん、東証だけの合計とは1%ほどずれる。
+MARKET_ALL_JP = "TokyoNagoya"
+SECTION_MARKETS_OLD = ("TSE1st", "TSE2nd", "TSEMothers", "TSEJASDAQ")
+SECTION_MARKETS_NEW = ("TSEPrime", "TSEStandard", "TSEGrowth")
+SECTION_MARKETS = (MARKET_ALL_JP,) + SECTION_MARKETS_OLD + SECTION_MARKETS_NEW
 
 # ★ Section は市場名（TSEPrime 等）であって投資部門ではない。
 #   仕様書 §2.1 の Section とは別物。取り違えると Foreign が0行になり、
@@ -1474,19 +1523,26 @@ def from_jquants_trading_flow(
     market
         市場名（TSEPrime 等）を1つに絞る。市場名が2つ以上あるのに None なら
         例外にする ── 合算すべきか1つを採るべきかは仕様に無いので、
-        勝手に決めない。
-        なお 2022-04-04 の市場区分見直しで TSE1st 等の旧区分も混ざる。
-        長期の系列を作るなら、どう対応付けるかは呼ぶ側が決めること。
+        勝手に決めない。実測値は MARKET_ALL_JP ほか SECTION_MARKETS を参照。
+
+        ★ 2022-04-04 の市場区分見直しで、TSE1st/2nd/Mothers/JASDAQ は
+          2022-04-01 で終わり、TSEPrime/Standard/Growth が 2022-04-08 から
+          始まる。**旧区分を選ぶと系列が 2022年で切れる。** 10年を通して
+          途切れないのは MARKET_ALL_JP（TokyoNagoya）だけなので、
+          長期の判定にはこれを使う。
     date_basis
-        'published'（既定）なら Date は公表日（PubDate）。
-        週末日 + 推定ラグではなく実際の公表日を使うので、
-        **TopSectorConfig(flow_publication_lag_days=0) と組で使う。**
-        'week_end' なら集計終了日（EnDate）。こちらは公表ラグが要る。
-        load_trading_flow / screen_from_disk はここを自動で結線する。
+        いつ読めたようになったかをどう決めるか。Date に何が入るかは
+        これによらず常に集計週（EnDate）。
+        'published'（既定）… 実際の公表日を AvailableFrom に入れる。
+        'week_end'         … 公表日を使わず、呼ぶ側が
+                             Date + flow_publication_lag_days で見積もる。
 
     Returns
     -------
-    [Date, Section, NetBuyingAmount]。単位は千円のまま（換算しない）。
+    [Date, Section, NetBuyingAmount, AvailableFrom]。
+    Date は集計週（週末日）。AvailableFrom はその週が読めるようになった日で、
+    date_basis='week_end' のときや公表日が無いときは NaT。
+    単位は千円のまま（換算しない）。
 
     当たらなければ例外にする。0行を返すと「海外投資家が買っていない」に
     化けて、買い推奨が永久に0件になる。そこが一番見つけにくい壊れ方。
@@ -1499,13 +1555,24 @@ def from_jquants_trading_flow(
     df = drop_revised_rows(raw.copy())
     cols = list(df.columns)
 
-    date_col = next((c for c in JQ_FLOW_DATE[date_basis] if c in cols), None)
+    # 行の識別子は常に集計週。公表日ではない（同じ公表日に2週載ることがある）
+    date_col = next((c for c in JQ_FLOW_WEEK_COLS if c in cols), None)
     if date_col is None:
         raise KeyError(
-            f"from_jquants_trading_flow: 日付の列が見つかりません。"
-            f" 候補 {JQ_FLOW_DATE[date_basis]} / 実物 {cols}。"
-            " probe --dataset investor_type で実測し、JQ_FLOW_DATE を直してください。"
+            f"from_jquants_trading_flow: 集計週の列が見つかりません。"
+            f" 候補 {JQ_FLOW_WEEK_COLS} / 実物 {cols}。"
+            " probe --dataset investor_type で実測し、JQ_FLOW_WEEK_COLS を直してください。"
         )
+
+    avail_col = None
+    if date_basis == "published":
+        avail_col = next((c for c in JQ_FLOW_PUB_COLS if c in cols), None)
+        if avail_col is None:
+            raise KeyError(
+                f"from_jquants_trading_flow: 公表日の列が見つかりません。"
+                f" 候補 {JQ_FLOW_PUB_COLS} / 実物 {cols}。"
+                " date_basis='week_end' なら公表日なしで（推定ラグで）動きます。"
+            )
 
     # -- 市場名 -------------------------------------------------------------
     mkt_col = next((c for c in JQ_FLOW_MARKET_COLS if c in cols), None)
@@ -1521,10 +1588,11 @@ def from_jquants_trading_flow(
                 raise ValueError(
                     f"市場名の列 {mkt_col!r} に {vals} が入っています。"
                     " 合算するのか1つを採るのかは仕様に無いので決められません。"
-                    " market= でどれを市場全体とみなすか指定してください。"
+                    f" market= でどれを市場全体とみなすか指定してください"
+                    f"（通しで切れないのは {MARKET_ALL_JP!r}）。"
                 )
 
-    out, how = _flow_long(df, date_col, cols)
+    out, how = _flow_long(df, date_col, cols, avail_col)
 
     # -- 検証。当たらなかったものを黙って0行にしない -------------------------
     out[COL_SECTION] = out[COL_SECTION].astype(str)
@@ -1555,15 +1623,23 @@ def from_jquants_trading_flow(
     if out[COL_NET_BUY].isna().all():
         raise ValueError("NetBuyingAmount が全部欠損しています。")
 
+    out = out[[COL_DATE, COL_SECTION, COL_NET_BUY, COL_AVAILABLE]]
     return out.sort_values([COL_DATE, COL_SECTION]).reset_index(drop=True)
 
 
-def _flow_long(df: pd.DataFrame, date_col: str, cols: list) -> tuple[pd.DataFrame, str]:
+def _flow_long(df: pd.DataFrame, date_col: str, cols: list,
+               avail_col: str | None = None) -> tuple[pd.DataFrame, str]:
     """横持ち（部門ごとに列）と縦持ち（部門が行）の両方を受ける。
 
+    date_col は集計週、avail_col はその週が読めるようになった日。
     どちらにも当たらなければ例外。どの形で読んだかも返す。
     """
     rows = []
+
+    def avail(frame: pd.DataFrame) -> pd.Series:
+        if avail_col is None:
+            return pd.Series(pd.NaT, index=frame.index, dtype="datetime64[ns]")
+        return _to_ns(frame[avail_col])
 
     # 横持ち: 差引が1列（Bal）
     for section, cands in JQ_FLOW_NET.items():
@@ -1573,6 +1649,7 @@ def _flow_long(df: pd.DataFrame, date_col: str, cols: list) -> tuple[pd.DataFram
                 COL_DATE: _to_ns(df[date_col]),
                 COL_SECTION: section,
                 COL_NET_BUY: pd.to_numeric(df[c], errors="coerce"),
+                COL_AVAILABLE: avail(df),
             }))
     if rows:
         return pd.concat(rows, ignore_index=True), "net"
@@ -1588,6 +1665,7 @@ def _flow_long(df: pd.DataFrame, date_col: str, cols: list) -> tuple[pd.DataFram
                 # 買 − 売。逆にすると売り越しでゲートが開く
                 COL_NET_BUY: (pd.to_numeric(df[cp], errors="coerce")
                               - pd.to_numeric(df[cs], errors="coerce")),
+                COL_AVAILABLE: avail(df),
             }))
     if rows:
         return pd.concat(rows, ignore_index=True), "buy_sell"
@@ -1601,7 +1679,7 @@ def _flow_long(df: pd.DataFrame, date_col: str, cols: list) -> tuple[pd.DataFram
                      None)
     if label_col is not None:
         value_col = next((c for c in cols
-                          if c not in (date_col, label_col)
+                          if c not in (date_col, label_col, avail_col)
                           and pd.api.types.is_numeric_dtype(df[c])), None)
         if value_col is not None:
             m = df[df[label_col].astype(str).isin(JQ_FLOW_SECTION_LABELS)]
@@ -1609,6 +1687,7 @@ def _flow_long(df: pd.DataFrame, date_col: str, cols: list) -> tuple[pd.DataFram
                 COL_DATE: _to_ns(m[date_col]),
                 COL_SECTION: m[label_col].astype(str).map(JQ_FLOW_SECTION_LABELS),
                 COL_NET_BUY: pd.to_numeric(m[value_col], errors="coerce"),
+                COL_AVAILABLE: avail(m),
             }), "long"
 
     raise KeyError(
@@ -1799,7 +1878,7 @@ def screen_from_disk(
     max_stocks_per_sector: int | None = None,
     consecutive_weeks: int = 3,
     no_gate: bool = False,
-    market: str | None = None,
+    market: str | None = MARKET_ALL_JP,
     date_basis: str = "published",
 ) -> ScreenResult:
     """data/jquants/ を読んで3レイヤーを通す。
@@ -1809,13 +1888,12 @@ def screen_from_disk(
         無ければ raw/investor_type/ を読む。それも無ければ Layer 2 は
         「確認できない」＝ ゲートを閉じる。--no-gate で外せる。
     market
-        市場名（TSEPrime 等）。投資部門別情報は市場ごとに来るので、
-        どれを市場全体とみなすかを決める必要がある。
+        市場名。投資部門別情報は市場ごとに来るので、どれを市場全体と
+        みなすかを決める必要がある。既定は MARKET_ALL_JP（TokyoNagoya）で、
+        10年を通して切れないのはこれだけ。
     date_basis
-        'published'（既定）なら Date は公表日。**このとき公表ラグは 0 にする**
-        ── 公表日にさらにラグを足すと二重に乗り、常に1週遅れて判定する。
-        例外は出ず、買いが出ない日が増えるだけなので気づきにくい。
-        ここで結線するので、呼ぶ側が2箇所を合わせる必要はない。
+        'published'（既定）なら実際の公表日を使う。'week_end' なら
+        週末 + 6日で見積もる。どちらでも Date は集計週。
     """
     if years is None:
         years = default_years(root, lookback)
@@ -1834,8 +1912,10 @@ def screen_from_disk(
         if flow is not None:
             flow_source = f"{root}/raw/investor_type（{date_basis}）"
 
-    # 公表日を Date にしたならラグは既に乗っている。二重に足さない。
-    lag = 0 if date_basis == "published" else 6
+    # Date は常に集計週なので、ラグは常に要る。ただし date_basis='published'
+    # なら AvailableFrom に実際の公表日が入っていて、そちらが優先される
+    # （_flow_available_from）。ここの 6 は公表日が欠けた行の保険。
+    lag = 6
 
     pipeline = DemandFlowPipeline(
         analyzer=SectorMomentumAnalyzer(
@@ -1880,9 +1960,10 @@ def main(argv=None) -> int:
                     help="海外投資家の連続買い越し週数")
     sc.add_argument("--no-gate", action="store_true",
                     help="Layer 2 のゲートを外す（フローが無いとき用）")
-    sc.add_argument("--market", default=None,
-                    help="投資部門別情報の市場名（TSEPrime 等）。"
-                         "市場が2つ以上あるときは必須")
+    sc.add_argument("--market", default=MARKET_ALL_JP,
+                    help=f"投資部門別情報の市場名。既定 {MARKET_ALL_JP}"
+                         f"（10年を通して切れないのはこれだけ）。"
+                         f"選べるのは {'/'.join(SECTION_MARKETS)}")
     sc.add_argument("--date-basis", choices=["published", "week_end"],
                     default="published",
                     help="フローの Date を公表日にするか集計終了日にするか。"

@@ -1383,15 +1383,41 @@ class TradingFlowAdapter(unittest.TestCase):
         self.assertEqual(out.loc[D.SECTION_INDIVIDUAL, D.COL_NET_BUY], -10.0)
         self.assertEqual(out.loc[D.SECTION_TRUSTBANK, D.COL_NET_BUY], 1.0)
 
-    def test_published_is_the_default_date(self):
-        # 公表日が来ているのだから、週末日＋推定ラグより正確
+    def test_date_is_always_the_week_not_the_publication_day(self):
+        # Date は「どの週の需給か」。公表日を入れてはいけない ──
+        # 過誤訂正で2週ぶんが同じ日に再公表されると1行に潰れる。
         out = D.from_jquants_trading_flow(self._raw())
-        self.assertEqual(out[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-20"))
+        self.assertEqual(out[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-14"))
+
+    def test_publication_day_goes_to_available_from(self):
+        # 公表日は捨てない。いつ読めたかは AvailableFrom が持つ
+        out = D.from_jquants_trading_flow(self._raw())
+        self.assertEqual(out[D.COL_AVAILABLE].iloc[0], pd.Timestamp("2026-08-20"))
 
     def test_week_end_uses_endate_not_enddate(self):
         # EndDate ではなく EnDate。最初ここを外していた
         out = D.from_jquants_trading_flow(self._raw(), date_basis="week_end")
         self.assertEqual(out[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-14"))
+
+    def test_week_end_basis_has_no_available_from(self):
+        # 公表日を使わない選択なので、AvailableFrom は空。
+        # 呼ぶ側が Date + 推定ラグで見積もる
+        out = D.from_jquants_trading_flow(self._raw(), date_basis="week_end")
+        self.assertTrue(out[D.COL_AVAILABLE].isna().all())
+
+    def test_two_weeks_republished_on_one_day_stay_two_rows(self):
+        # 実測（2024-09-10 に 08-23 週と 08-30 週がまとめて再公表された）。
+        # 公表日を Date にしていた頃は、ここで2週が1行に潰れていた。
+        raw = self._raw(
+            n=2,
+            PubDate=["2024-09-10", "2024-09-10"],
+            StDate=["2024-08-19", "2024-08-26"],
+            EnDate=["2024-08-23", "2024-08-30"],
+            FrgnBal=[-398.0, -245.0])
+        out = D.from_jquants_trading_flow(raw)
+        f = out[out[D.COL_SECTION] == D.SECTION_FOREIGN]
+        self.assertEqual(len(f), 2)
+        self.assertEqual(sorted(f[D.COL_NET_BUY]), [-398.0, -245.0])
 
     def test_buy_minus_sell_when_bal_is_absent(self):
         raw = pd.DataFrame({
@@ -1480,11 +1506,23 @@ class TradingFlowAdapter(unittest.TestCase):
             D.from_jquants_trading_flow(raw)
         self.assertIn("probe", str(cm.exception))
 
-    def test_missing_date_column_raises(self):
+    def test_missing_publication_column_raises(self):
         raw = self._raw().drop(columns=["PubDate"])
         with self.assertRaises(KeyError) as cm:
             D.from_jquants_trading_flow(raw)
-        self.assertIn("日付", str(cm.exception))
+        self.assertIn("公表日", str(cm.exception))
+
+    def test_missing_publication_column_is_fine_on_week_end_basis(self):
+        # 公表日が無くても、推定ラグで動く道は残す
+        raw = self._raw().drop(columns=["PubDate"])
+        out = D.from_jquants_trading_flow(raw, date_basis="week_end")
+        self.assertEqual(out[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-14"))
+
+    def test_missing_week_column_raises(self):
+        raw = self._raw().drop(columns=["EnDate"])
+        with self.assertRaises(KeyError) as cm:
+            D.from_jquants_trading_flow(raw)
+        self.assertIn("集計週", str(cm.exception))
 
     def test_empty_input_raises(self):
         with self.assertRaises(ValueError):
@@ -1498,8 +1536,7 @@ class TradingFlowAdapter(unittest.TestCase):
 
     # -- ゲートへ渡る --------------------------------------------------------
 
-    def test_output_feeds_the_gate_with_zero_lag(self):
-        # 公表日を Date にしたなら、ラグは既に乗っている。0 で使う。
+    def test_output_feeds_the_gate(self):
         raw = self._raw(
             n=3,
             PubDate=["2025-12-25", "2026-01-08", "2026-01-15"],
@@ -1508,25 +1545,41 @@ class TradingFlowAdapter(unittest.TestCase):
             FrgnBal=[100.0, 200.0, 300.0])
         flow = D.from_jquants_trading_flow(raw)
         a = D.SectorMomentumAnalyzer(sector_config=D.TopSectorConfig(
-            top_n=1, flow_publication_lag_days=0))
+            top_n=1, flow_publication_lag_days=6))
         self.assertEqual(a.foreign_flow_streak(flow, "2026-01-20"), 3)
 
-    def test_double_lag_would_lose_a_week(self):
-        # ラグを二重に掛けると、公表済みの週が「まだ」扱いになる。
-        # 例外は出ず、買いが出ない日が増えるだけなので気づきにくい。
+    def test_real_publication_day_beats_the_estimated_lag(self):
+        # 実測の公表ラグは6〜18日ある。一律6日で見積もると、
+        # まだ公表されていない週を読んだことにしてしまう（先読み）。
+        # AvailableFrom があるなら、推定ラグの設定に関わらずそちらを使う。
         raw = self._raw(
             n=3,
-            PubDate=["2025-12-25", "2026-01-08", "2026-01-15"],
+            # 3週目だけ公表が遅れ、判断日 01-18 の時点ではまだ出ていない
+            PubDate=["2025-12-25", "2026-01-08", "2026-01-22"],
             StDate=["2025-12-15", "2025-12-29", "2026-01-05"],
             EnDate=["2025-12-19", "2026-01-02", "2026-01-09"],
             FrgnBal=[100.0, 200.0, 300.0])
         flow = D.from_jquants_trading_flow(raw)
-        zero = D.SectorMomentumAnalyzer(
-            sector_config=D.TopSectorConfig(flow_publication_lag_days=0))
+        for lag in (0, 6):
+            a = D.SectorMomentumAnalyzer(
+                sector_config=D.TopSectorConfig(flow_publication_lag_days=lag))
+            self.assertEqual(a.foreign_flow_streak(flow, "2026-01-18"), 2,
+                             f"lag={lag} で公表前の週を読んでいる")
+
+    def test_estimated_lag_is_used_only_where_publication_is_missing(self):
+        # 公表日が無い行だけ Date + ラグで見積もる
+        raw = self._raw(
+            n=2,
+            PubDate=["2025-12-25", "2026-01-08"],
+            StDate=["2025-12-15", "2025-12-29"],
+            EnDate=["2025-12-19", "2026-01-02"],
+            FrgnBal=[100.0, 200.0])
+        flow = D.from_jquants_trading_flow(raw, date_basis="week_end")
         six = D.SectorMomentumAnalyzer(
             sector_config=D.TopSectorConfig(flow_publication_lag_days=6))
-        self.assertEqual(zero.foreign_flow_streak(flow, "2026-01-18"), 3)
-        self.assertEqual(six.foreign_flow_streak(flow, "2026-01-18"), 2)
+        # 01-02 週は 01-08 から読める。01-06 の時点ではまだ1週ぶん
+        self.assertEqual(six.foreign_flow_streak(flow, "2026-01-06"), 1)
+        self.assertEqual(six.foreign_flow_streak(flow, "2026-01-09"), 2)
 
 
 class TradingFlowOnDisk(unittest.TestCase):
