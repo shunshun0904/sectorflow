@@ -1373,6 +1373,208 @@ def from_jquants_info(master: pd.DataFrame, prices: pd.DataFrame,
     return joined[[COL_CODE, COL_DATE, COL_SECTOR17, COL_MKTCAP]].reset_index(drop=True)
 
 
+# ---------------------------------------------------------------------------
+# 投資部門別売買状況（Layer 2）
+#
+# ★ 実 API のカラム名は未確認。probe --dataset investor_type で実測したら、
+#   下の候補表の先頭に実測値を足すこと。
+#
+# ここに無い名前は「知らない」であって「無い」ではないので、当たらなければ
+# 例外にする。0行を返すと「海外投資家が買っていない」に化けて、買い推奨が
+# 永久に0件になる。ゲートが閉じた理由が消えるのが、いちばん見つけにくい。
+# ---------------------------------------------------------------------------
+
+# 週末（金曜）の日付。公表日ではない。
+JQ_FLOW_DATE = {
+    "week_end":  ("EndDate", "WeekEnd", "Date"),
+    "published": ("PublishedDate", "PubDate"),
+}
+
+# 差引（買い − 売り）が1列で来る場合
+JQ_FLOW_NET = {
+    SECTION_FOREIGN:    ("ForeignersBalance", "FrgnBal"),
+    SECTION_INDIVIDUAL: ("IndividualsBalance", "IndivBal"),
+    SECTION_TRUSTBANK:  ("TrustBanksBalance", "TrstBkBal"),
+}
+
+# 差引が無く、買い／売りが別列で来る場合
+JQ_FLOW_BUY_SELL = {
+    SECTION_FOREIGN:    (("ForeignersPurchases", "FrgnPur"),
+                         ("ForeignersSales", "FrgnSal")),
+    SECTION_INDIVIDUAL: (("IndividualsPurchases", "IndivPur"),
+                         ("IndividualsSales", "IndivSal")),
+    SECTION_TRUSTBANK:  (("TrustBanksPurchases", "TrstBkPur"),
+                         ("TrustBanksSales", "TrstBkSal")),
+}
+
+# ★ 市場区分（プライム等）。仕様書 §2.1 の Section（投資部門）とは別物。
+#   ここを取り違えると Foreign が0行になり、買い推奨が永久に0件になる。
+#   例外は出ない。この取り違えが Layer 2 でいちばん危ない。
+JQ_FLOW_MARKET_COLS = ("Section", "Sect", "Mkt", "MktNm", "MarketDivision")
+
+
+def from_jquants_trading_flow(
+    raw: pd.DataFrame,
+    market: str | None = None,
+    date_basis: str = "week_end",
+) -> pd.DataFrame:
+    """投資部門別売買状況を [Date, Section, NetBuyingAmount] に直す。
+
+    Parameters
+    ----------
+    raw
+        取得したままの表。カラム構成は実測前なので、候補表と突き合わせる。
+    market
+        市場区分（プライム等）を1つに絞る。実物に市場区分の列があり、
+        値が2つ以上あるのに None なら例外にする ── 合算すべきか1区分を
+        採るべきかは仕様に無いので、勝手に決めない。
+    date_basis
+        'week_end'（既定）なら Date は週末（金曜）。
+        'published' なら公表日。**公表日を渡すときは
+        TopSectorConfig(flow_publication_lag_days=0) にすること。**
+        既定の 6 のままだと木曜の日付にさらに6日足すことになり、
+        常に1週遅れて判定する。例外は出ず、買いが出ない日が増えるだけ。
+        screen_from_disk はここを自動で結線する。
+
+    Returns
+    -------
+    [Date, Section, NetBuyingAmount]。Section は Foreign / Individual /
+    TrustBank のいずれか。単位は API のまま（V1 は千円だった）。
+    **換算しない** ── 勝手に1000倍すると、実際は円だった場合に黙って
+    別の答えになる。min_foreign_net_buying を 0 以外にするときだけ効く。
+    """
+    if date_basis not in JQ_FLOW_DATE:
+        raise ValueError(f"date_basis は {list(JQ_FLOW_DATE)}: {date_basis!r}")
+    if raw is None or len(raw) == 0:
+        raise ValueError("from_jquants_trading_flow: 空の表を渡されました。")
+
+    cols = list(raw.columns)
+    df = raw.copy()
+
+    # -- 日付 ---------------------------------------------------------------
+    date_col = next((c for c in JQ_FLOW_DATE[date_basis] if c in cols), None)
+    if date_col is None:
+        raise KeyError(
+            f"from_jquants_trading_flow: 日付の列が見つかりません。"
+            f" 候補 {JQ_FLOW_DATE[date_basis]} / 実物 {cols}。"
+            " probe --dataset investor_type で実測し、JQ_FLOW_DATE を直してください。"
+        )
+
+    # -- 市場区分 -----------------------------------------------------------
+    mkt_col = next((c for c in JQ_FLOW_MARKET_COLS if c in cols), None)
+    if mkt_col is not None:
+        vals = sorted(set(df[mkt_col].dropna().astype(str)))
+        # 値が投資部門そのものなら、それは市場区分ではない
+        if not set(vals) <= set(SECTIONS_ALLOWED):
+            if market is not None:
+                df = df[df[mkt_col].astype(str) == str(market)]
+                if df.empty:
+                    raise ValueError(
+                        f"市場区分 {market!r} の行がありません。あるのは {vals}。")
+            elif len(vals) > 1:
+                raise ValueError(
+                    f"市場区分の列 {mkt_col!r} に {vals} が入っています。"
+                    " 合算するのか1つを採るのかは仕様に無いので決められません。"
+                    " market= でどれを市場全体とみなすか指定してください。"
+                )
+
+    out = _flow_long(df, date_col, cols)
+
+    # -- 検証。ここを通らないものは黙って0行にしない -------------------------
+    out[COL_SECTION] = out[COL_SECTION].astype(str)
+    bad = set(out[COL_SECTION]) - set(SECTIONS_ALLOWED)
+    if bad:
+        raise ValueError(f"知らない投資部門が混じっています: {sorted(bad)}")
+    if not (out[COL_SECTION] == SECTION_FOREIGN).any():
+        raise ValueError(
+            "海外投資家（Foreign）の行が1つもありません。"
+            " 市場区分の列を投資部門と取り違えていないか確かめてください"
+            f"（実物の列: {cols}）。このまま通すと買い推奨が永久に0件になります。"
+        )
+    dup = out.duplicated([COL_DATE, COL_SECTION]).sum()
+    if dup:
+        raise ValueError(
+            f"(Date, Section) が {dup} 件重複しています。"
+            " 市場区分が畳めていない可能性があります ── このまま渡すと"
+            " foreign_flow_streak が黙って1区分だけを採ります。"
+        )
+    if out[COL_NET_BUY].isna().all():
+        raise ValueError("NetBuyingAmount が全部欠損しています。")
+
+    return out.sort_values([COL_DATE, COL_SECTION]).reset_index(drop=True)
+
+
+def _flow_long(df: pd.DataFrame, date_col: str, cols: list) -> pd.DataFrame:
+    """横持ち（部門ごとに列）と縦持ち（部門が行）の両方を受ける。
+
+    どちらにも当たらなければ例外。片方に当たったことを明示的に確かめる。
+    """
+    rows = []
+
+    # 横持ち: 差引が1列
+    for section, cands in JQ_FLOW_NET.items():
+        c = next((x for x in cands if x in cols), None)
+        if c is not None:
+            rows.append(pd.DataFrame({
+                COL_DATE: _to_ns(df[date_col]),
+                COL_SECTION: section,
+                COL_NET_BUY: pd.to_numeric(df[c], errors="coerce"),
+            }))
+    if rows:
+        return pd.concat(rows, ignore_index=True)
+
+    # 横持ち: 買いと売りが別列。差引はこちらで作る
+    for section, (pur, sal) in JQ_FLOW_BUY_SELL.items():
+        cp = next((x for x in pur if x in cols), None)
+        cs = next((x for x in sal if x in cols), None)
+        if cp is not None and cs is not None:
+            rows.append(pd.DataFrame({
+                COL_DATE: _to_ns(df[date_col]),
+                COL_SECTION: section,
+                # 買い − 売り。逆にすると売り越しでゲートが開く
+                COL_NET_BUY: (pd.to_numeric(df[cp], errors="coerce")
+                              - pd.to_numeric(df[cs], errors="coerce")),
+            }))
+    if rows:
+        return pd.concat(rows, ignore_index=True)
+
+    # 縦持ち: 投資部門が行方向。
+    # dtype では選ばない ── pandas の版によって文字列が object だったり
+    # str だったりする（この環境の parquet は str で返る）。値で見る。
+    label_col = next((c for c in cols
+                      if c != date_col
+                      and set(df[c].dropna().astype(str)) & set(JQ_FLOW_SECTION_LABELS)),
+                     None)
+    if label_col is not None:
+        value_col = next((c for c in cols
+                          if c not in (date_col, label_col)
+                          and pd.api.types.is_numeric_dtype(df[c])), None)
+        if value_col is not None:
+            m = df[df[label_col].astype(str).isin(JQ_FLOW_SECTION_LABELS)]
+            return pd.DataFrame({
+                COL_DATE: _to_ns(m[date_col]),
+                COL_SECTION: m[label_col].astype(str).map(JQ_FLOW_SECTION_LABELS),
+                COL_NET_BUY: pd.to_numeric(m[value_col], errors="coerce"),
+            })
+
+    raise KeyError(
+        "from_jquants_trading_flow: 投資部門の列が見つかりません。"
+        f" 実物の列: {cols}。"
+        f" 差引の候補 {JQ_FLOW_NET} / 買い売りの候補 {JQ_FLOW_BUY_SELL}。"
+        " probe --dataset investor_type で実測し、候補表を直してください。"
+    )
+
+
+# 縦持ちのときの投資部門ラベル
+JQ_FLOW_SECTION_LABELS = {
+    "海外投資家": SECTION_FOREIGN, "外国人": SECTION_FOREIGN,
+    "Foreigners": SECTION_FOREIGN, "Foreign": SECTION_FOREIGN,
+    "個人": SECTION_INDIVIDUAL, "Individuals": SECTION_INDIVIDUAL,
+    "Individual": SECTION_INDIVIDUAL,
+    "信託銀行": SECTION_TRUSTBANK, "TrustBanks": SECTION_TRUSTBANK,
+    "TrustBank": SECTION_TRUSTBANK,
+}
+
 def load_jquants_frames(
     root: str | Path,
     years: Iterable[int],
