@@ -929,6 +929,109 @@ finally:
     shutil.rmtree(root, ignore_errors=True)
 
 # ═══════════════════════════════════════════════════════════════════════
+# 12. 投資部門別情報。実物に当てて確かめる
+#
+#     ここは実データが手元にあるので、模擬ではなく本物で検査する。
+#     無ければ飛ばす（取得前でも fetch-check は通したい）。
+# ═══════════════════════════════════════════════════════════════════════
+print("\n" + "─" * 62)
+print("12. 投資部門別情報（実データ）")
+
+import glob as _glob
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+_flow_files = sorted(_glob.glob("data/jquants/raw/investor_type/year=*/*.parquet"))
+
+if not _flow_files:
+    print("   raw/investor_type/ がまだ無いので飛ばします")
+else:
+    import demand_flow as D
+    _raw = pd.concat([pd.read_parquet(f) for f in _flow_files], ignore_index=True)
+
+    # -- 市場区分 --------------------------------------------------------
+    _mkts = set(_raw["Section"].dropna().astype(str))
+    ok("市場区分が複数あることを認識している", len(_mkts) > 1, f"{sorted(_mkts)}")
+    ok("既定の市場が実在する", D.MARKET_ALL_JP in _mkts, f"{D.MARKET_ALL_JP}")
+
+    # 既定の市場だけが通しで切れないこと。ここが崩れると、旧区分を
+    # 既定にしてしまい 2022年以降ずっと買い推奨0件になる
+    _span = _raw.groupby("Section")["EnDate"].agg(["min", "max"])
+    _latest = _raw["EnDate"].max()
+    _alive = set(_span[_span["max"] == _latest].index)
+    ok("既定の市場は最新週まで続いている", D.MARKET_ALL_JP in _alive,
+       f"最新 {_latest} まで残っているのは {sorted(_alive)}")
+    _from_start = set(_span[_span["min"] == _raw["EnDate"].min()].index)
+    ok("既定の市場は初週から通しである",
+       D.MARKET_ALL_JP in (_alive & _from_start),
+       f"通しで残るのは {sorted(_alive & _from_start)}")
+
+    # -- market を渡さないなら例外 ---------------------------------------
+    try:
+        D.from_jquants_trading_flow(_raw)
+        ok("市場が複数なら market 無しは例外", False, "黙って通した")
+    except ValueError as exc:
+        ok("市場が複数なら market 無しは例外", "市場名" in str(exc))
+
+    _flow = D.from_jquants_trading_flow(_raw, market=D.MARKET_ALL_JP)
+
+    # -- 3部門すべて拾えているか -----------------------------------------
+    # Foreign だけ当たって他が落ちる形がいちばん危ない。
+    # 「Foreign はある」ので素通りしてしまう
+    ok("投資部門を3つとも拾えている",
+       set(_flow[D.COL_SECTION]) == set(D.SECTIONS_ALLOWED),
+       f"{sorted(set(_flow[D.COL_SECTION]))}")
+
+    # -- Date は集計週であって公表日ではない -----------------------------
+    _dates = set(_flow[D.COL_DATE].dt.strftime("%Y-%m-%d"))
+    _pubs = set(pd.to_datetime(_raw["PubDate"]).dt.strftime("%Y-%m-%d"))
+    _ends = set(pd.to_datetime(_raw["EnDate"]).dt.strftime("%Y-%m-%d"))
+    ok("Date は集計週（EnDate）である", _dates <= _ends)
+    ok("Date に公表日を入れていない", not (_dates <= _pubs) or _pubs == _ends)
+
+    # -- 過誤訂正で同じ日にまとめて再公表された週が潰れていないか --------
+    #    実測: 2024-09-10 に 08-23 週と 08-30 週が同時に出ている。
+    #    公表日を Date にしていた頃は、ここで2週が1行になっていた
+    _ded = (_raw[_raw["Section"] == D.MARKET_ALL_JP]
+            .sort_values("PubDate")
+            .drop_duplicates(subset=["Section", "StDate", "EnDate"], keep="last"))
+    _shared = _ded["PubDate"].value_counts()
+    _shared = _shared[_shared > 1]
+    _fgn = _flow[_flow[D.COL_SECTION] == D.SECTION_FOREIGN]
+    ok("集計週の数だけ行がある（公表日で潰れていない）",
+       len(_fgn) == len(_ded),
+       f"週 {len(_ded)} に対し {len(_fgn)} 行")
+    if len(_shared):
+        _n = int(_shared.sum())
+        ok(f"同じ日にまとめて再公表された {_n} 週が別々に残っている",
+           len(_fgn[_fgn[D.COL_AVAILABLE].isin(pd.to_datetime(_shared.index))]) == _n)
+    else:
+        print("   （まとめて再公表された週は今回のデータには無い）")
+
+    # -- 公表日が抜けていないか ------------------------------------------
+    ok("公表日がすべての行に入っている", _fgn[D.COL_AVAILABLE].notna().all())
+
+    # -- 先読みしていないか ----------------------------------------------
+    #    公表日は必ず週末より後。逆なら「出る前に読んだ」ことになる
+    _lag = (_fgn[D.COL_AVAILABLE] - _fgn[D.COL_DATE]).dt.days
+    ok("公表日は必ず集計週より後", bool((_lag > 0).all()),
+       f"最小 {int(_lag.min())} 日")
+    # 一律6日の見積もりでは足りない週がどれだけあるか（実測の裏取り）
+    _late = int((_lag > 6).sum())
+    ok("推定ラグ6日では足りない週があることを把握している", _late > 0,
+       f"{_late}/{len(_lag)} 週は7日以上（最大 {int(_lag.max())} 日）")
+
+    # -- ゲートが開きも閉じもすること ------------------------------------
+    #    常に閉じっぱなし／開きっぱなしなら、ゲートとして働いていない
+    _pos = (_fgn.sort_values(D.COL_DATE)[D.COL_NET_BUY] > 0).tolist()
+    _run, _opens = 0, 0
+    for _v in _pos:
+        _run = _run + 1 if _v else 0
+        if _run >= 3:
+            _opens += 1
+    ok("3週連続の買い越しが成立する週も、しない週もある",
+       0 < _opens < len(_pos),
+       f"{_opens}/{len(_pos)} 週で成立")
+
+# ═══════════════════════════════════════════════════════════════════════
 print("\n" + "═" * 62)
 if BAD:
     print(f"❌ {BAD} 件が通らなかった")
