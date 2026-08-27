@@ -28,7 +28,7 @@ on:
         required: true
         default: daily
         type: choice
-        options: [daily, weekly, master, backfill, extras, panel, screen]
+        options: [daily, weekly, master, backfill, extras, flow, panel, screen]
       from_year:
         description: 'backfill の開始年'
         required: false
@@ -220,6 +220,14 @@ jobs:
               push_now "master"
               python python/jquants_fetch.py extras --root "${ROOT}" --from "${SINCE}"
               push_now "extras"
+              # Layer 2。extras に相乗りさせない ── ここが落ちても
+              # short_ratio と margin_weekly の取得は済んでいる。
+              python python/jquants_fetch.py flow --root "${ROOT}" --from "${SINCE}"
+              push_now "investor_type"
+              ;;
+            flow)
+              # 投資部門別情報だけ。10年ぶんを入れ直すときはこちら。
+              python python/jquants_fetch.py flow --root "${ROOT}" --from 2016-01-01
               ;;
             screen)
               echo "スクリーニングだけ回します（取得はしません）"

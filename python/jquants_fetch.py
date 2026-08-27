@@ -75,6 +75,9 @@ ENDPOINTS = {
     "short_ratio": "/v2/markets/short-ratio",
     # 信用取引週末残高。weekly- が付くと 404 だった。実測は margin-interest。
     "margin_weekly": "/v2/markets/margin-interest",
+    # 投資部門別情報。公式仕様（2026-08、eq-investor-types）より。
+    # v1 の /markets/trades_spec は 2026-06-01 に廃止済み。旧パスは使わない。
+    "investor_type": "/v2/equities/investor-types",
 }
 
 # probe が順に試す候補。当たったものを --write-config で保存できる。
@@ -110,10 +113,12 @@ ENDPOINT_CANDIDATES = {
     # なお、これは市場区分（プライム等）ごとの集計で、17業種の内訳は
     # 持たない。業種別に結合することはできない（demand_flow.py の C.1）。
     "investor_type": [
+        "/v2/equities/investor-types",          # 公式仕様の値
+        # 以下は当てずっぽうで並べていたもの。全部外れだった
+        # （/markets/ ではなく /equities/ の下だった）。
+        # probe が当たりを探すときのために残してある。
         "/v2/markets/trades-spec",
         "/v2/markets/trading-by-investor-type",
-        "/v2/markets/trading_by_investor_type",
-        "/v2/markets/investor-type",
     ],
 }
 
@@ -124,8 +129,12 @@ RESULT_KEY = {
     "master": "data",
     "short_ratio": "data",
     "margin_weekly": "data",
+    "investor_type": "data",
 }
 
+# 公式仕様（eq-investor-types）が pagination_key と明記しているのを確認した。
+# 長らく「どの応答にもトークンが現れず名前を確認できていない」ままだったが、
+# 少なくとも名前は正しい。
 PAGINATION_KEY = "pagination_key"
 
 # 実測済み（2026-08-20）。
@@ -423,10 +432,13 @@ def probe_schema(sample_date: str | None = None,
 
     PARAM_CANDIDATES = {
         "margin_weekly": [{"date": f} for f in fridays] + [{"date": sample_date}, {}],
+        # 公式仕様（eq-investor-types）は from / to（公表日の範囲）。
+        # YYYYMMDD でも YYYY-MM-DD でも通る、と書かれている。
+        # 週次で公表は木曜なので、8週あれば祝日週を跨いでも1本は入る。
         "investor_type": [
             {"from": eight_weeks_ago, "to": sample_date},
-            {"from_date": eight_weeks_ago, "to_date": sample_date},
-            *({"date": f} for f in fridays),
+            {"from": eight_weeks_ago.replace("-", ""),
+             "to": sample_date.replace("-", "")},
             {},
         ],
     }
@@ -611,6 +623,7 @@ def storage_paths(root: str | Path) -> dict[str, Path]:
         "raw_master": root / "raw" / "master",
         "raw_short": root / "raw" / "short_ratio",
         "raw_margin": root / "raw" / "margin_weekly",
+        "raw_investor": root / "raw" / "investor_type",
         "interim": root / "interim",
         "processed": root / "processed",
         "meta": root / "meta",
@@ -668,12 +681,34 @@ def write_month(df: pd.DataFrame, dirpath: Path, year: int, month: int) -> Path:
     return path
 
 
+# データセット → storage_paths のキー。
+# storage_paths と fetch_simple_range が別々のリストを持っていたので、
+# 片方にだけ足すと KeyError になっていた。表を1つにする。
+RAW_DIR_KEYS = {
+    "short_ratio":   "raw_short",
+    "margin_weekly": "raw_margin",
+    "investor_type": "raw_investor",
+}
+
 # 年ファイルの重複判定に使う鍵。データセットごとに違う。
-# margin_weekly は銘柄別（Date, Code）、short_ratio は33業種別（Date, S33）。
 # 鍵が無いデータセットは全列で重複を見る。
+#
+# investor_type に PubDate を入れているのは意図的である。
+# 2023-04-03 以降の過誤訂正は、訂正前と訂正後の両方が配信される
+# （(Section, StDate, EnDate) が同じで PubDate が違う）。
+# 生の置き場は両方を残す ── どちらを採るかは読む側（アダプタ）の判断で、
+# 保存の時点で捨てると、あとから「訂正前は何だったか」を追えなくなる。
 YEAR_FILE_KEYS = {
-    "short_ratio":  ("Date", "S33"),
+    "short_ratio":   ("Date", "S33"),
     "margin_weekly": ("Date", "Code"),
+    "investor_type": ("Section", "StDate", "EnDate", "PubDate"),
+}
+
+# 年ファイルに切るとき、どの列で年を見るか。
+# investor_type は Date 列を持たない（PubDate / StDate / EnDate）。
+# COLUMNS["date"] 決め打ちだと KeyError で落ちる。
+DATE_COLUMN_CANDIDATES = {
+    "investor_type": ("EnDate", "PubDate", "StDate"),
 }
 
 
@@ -865,6 +900,23 @@ def fetch_daily_quotes_range(
               f"範囲は {floor or '?'} から）")
 
 
+def _year_split_column(dataset: str, df: pd.DataFrame) -> str:
+    """年ファイルに切るときに見る日付列を選ぶ。
+
+    investor_type は Date を持たない（PubDate / StDate / EnDate）。
+    COLUMNS["date"] 決め打ちだと KeyError で落ちる。
+    """
+    cands = DATE_COLUMN_CANDIDATES.get(dataset, (COLUMNS["date"],))
+    for c in cands:
+        if c in df.columns:
+            return c
+    raise RuntimeError(
+        f"{dataset}: 年に切るための日付列がありません。"
+        f" 候補 {cands} / 実物 {list(df.columns)}。"
+        f" probe --dataset {dataset} で実測し、DATE_COLUMN_CANDIDATES を直してください。"
+    )
+
+
 def fetch_simple_range(
     dataset: str,
     root: str | Path,
@@ -883,7 +935,7 @@ def fetch_simple_range(
     取り直すと古い側が返ってこなくなる。上書きすると消える。
     """
     paths = storage_paths(root)
-    key = {"short_ratio": "raw_short", "margin_weekly": "raw_margin"}[dataset]
+    key = RAW_DIR_KEYS[dataset]
     outdir = paths[key]
 
     for params in ({"from": start, "to": end}, {"date": None}):
@@ -896,7 +948,7 @@ def fetch_simple_range(
                 print(f"  {params} は通らず: {exc}")
             continue
         if not df.empty:
-            col = COLUMNS["date"]
+            col = _year_split_column(dataset, df)
             df["_y"] = df[col].astype(str).str.slice(0, 4).astype(int)
             for y, g in df.groupby("_y"):
                 if verbose:
@@ -923,13 +975,23 @@ def fetch_simple_range(
         time.sleep(sleep)
     if frames:
         allg = pd.concat(frames, ignore_index=True)
-        col = COLUMNS["date"]
+        col = _year_split_column(dataset, allg)
         allg["_y"] = allg[col].astype(str).str.slice(0, 4).astype(int)
         for y, g in allg.groupby("_y"):
             if verbose:
                 print(f"  -> year={y} ({len(g)}行)")
             write_year(g.drop(columns=["_y"]), outdir, int(y),
                        dataset=dataset, verbose=verbose)
+        return
+
+    # ここまで来たということは1行も取れていない。黙って正常終了しない ──
+    # 「取得は成功したのにゲートが閉じたまま」になると、原因の切り分けが
+    # 効かなくなる（データが無いのか、売り越しなのか分からない）。
+    raise RuntimeError(
+        f"{dataset}: {start} 〜 {end} で1行も取れませんでした。"
+        f" エンドポイント {ENDPOINTS[dataset]} かパラメータの綴りが"
+        f" 実物と違う可能性があります。probe --dataset {dataset} を先に通してください。"
+    )
 
 
 def fetch_master_snapshots(
@@ -1672,6 +1734,12 @@ def main(argv=None) -> int:
     p3.add_argument("--from", dest="y0", type=int, required=True)
     p3.add_argument("--to", dest="y1", type=int, required=True)
 
+    p4b = sub.add_parser("flow", help="Layer 2: 投資部門別情報（週次・市場区分別）")
+    p4b.add_argument("--root", required=True)
+    p4b.add_argument("--from", dest="start", required=True,
+                     help="公表日の範囲の始まり")
+    p4b.add_argument("--to", dest="end", default=None)
+
     p4 = sub.add_parser("extras", help="フェーズ3-3: 空売り比率と信用残高")
     p4.add_argument("--root", required=True)
     p4.add_argument("--from", dest="start", required=True)
@@ -1744,6 +1812,13 @@ def main(argv=None) -> int:
                                  delete_months=True)
                 except FileNotFoundError:
                     pass
+        return 0
+
+    if a.cmd == "flow":
+        # extras に相乗りさせない。未検証のエンドポイントが落ちたときに
+        # short_ratio と margin_weekly の取得まで巻き添えで止まるのを避ける。
+        end = a.end or date.today().isoformat()
+        fetch_simple_range("investor_type", a.root, a.start, end)
         return 0
 
     if a.cmd == "extras":

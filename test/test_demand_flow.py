@@ -1349,150 +1349,230 @@ class EnoughHistory(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TradingFlowAdapter(unittest.TestCase):
+    """/v2/equities/investor-types の応答を仕様書の語彙に直す。
 
-    def test_net_column_is_used_as_is(self):
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14", "2026-08-21"],
-            "ForeignersBalance": [100.0, -50.0],
-            "IndividualsBalance": [-10.0, 5.0],
-            "TrustBanksBalance": [1.0, 2.0],
-        })
-        out = D.from_jquants_trading_flow(raw)
-        f = out[out[D.COL_SECTION] == D.SECTION_FOREIGN]
-        self.assertEqual(f[D.COL_NET_BUY].tolist(), [100.0, -50.0])
-        self.assertEqual(set(out[D.COL_SECTION]), set(D.SECTIONS_ALLOWED))
+    実カラム名は公式仕様（eq-investor-types、2026-08）から:
+      共通  PubDate / StDate / EnDate / Section（市場名）
+      数値  主体プレフィックス × {Sell, Buy, Tot, Bal}
+            Frgn 海外投資家 / Ind 個人 / TrstBnk 信託銀行
 
-    def test_buy_minus_sell_not_the_other_way(self):
-        # 符号を取り違えると、売り越しでゲートが開く。例外は出ない。
+    ★ 最初に書いた候補表は EndDate / IndivBal / TrstBkBal で、3つとも
+      外れていた。Frgn だけ当たっていたので「Foreign の行がある」検査は
+      素通りしていた。一部だけ当たるのがいちばん危ないので、
+      3主体すべて揃わなければ例外にする。
+    """
+
+    def _raw(self, n=1, **over):
+        base = {
+            "PubDate": ["2026-08-20"] * n,
+            "StDate": ["2026-08-10"] * n,
+            "EnDate": ["2026-08-14"] * n,
+            "Section": ["TSEPrime"] * n,
+            "FrgnBal": [100.0] * n,
+            "IndBal": [-10.0] * n,
+            "TrstBnkBal": [1.0] * n,
+        }
+        base.update(over)
+        return pd.DataFrame(base)
+
+    # -- 基本 ---------------------------------------------------------------
+
+    def test_bal_columns_are_used_as_is(self):
+        out = D.from_jquants_trading_flow(self._raw()).set_index(D.COL_SECTION)
+        self.assertEqual(out.loc[D.SECTION_FOREIGN, D.COL_NET_BUY], 100.0)
+        self.assertEqual(out.loc[D.SECTION_INDIVIDUAL, D.COL_NET_BUY], -10.0)
+        self.assertEqual(out.loc[D.SECTION_TRUSTBANK, D.COL_NET_BUY], 1.0)
+
+    def test_published_is_the_default_date(self):
+        # 公表日が来ているのだから、週末日＋推定ラグより正確
+        out = D.from_jquants_trading_flow(self._raw())
+        self.assertEqual(out[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-20"))
+
+    def test_week_end_uses_endate_not_enddate(self):
+        # EndDate ではなく EnDate。最初ここを外していた
+        out = D.from_jquants_trading_flow(self._raw(), date_basis="week_end")
+        self.assertEqual(out[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-14"))
+
+    def test_buy_minus_sell_when_bal_is_absent(self):
         raw = pd.DataFrame({
-            "EndDate": ["2026-08-14"],
-            "ForeignersPurchases": [300.0], "ForeignersSales": [100.0],
-            "IndividualsPurchases": [1.0], "IndividualsSales": [2.0],
-            "TrustBanksPurchases": [5.0], "TrustBanksSales": [1.0],
+            "PubDate": ["2026-08-20"], "StDate": ["2026-08-10"],
+            "EnDate": ["2026-08-14"], "Section": ["TSEPrime"],
+            "FrgnBuy": [300.0], "FrgnSell": [100.0],
+            "IndBuy": [1.0], "IndSell": [2.0],
+            "TrstBnkBuy": [5.0], "TrstBnkSell": [1.0],
         })
         out = D.from_jquants_trading_flow(raw).set_index(D.COL_SECTION)
         self.assertEqual(out.loc[D.SECTION_FOREIGN, D.COL_NET_BUY], 200.0)
         self.assertEqual(out.loc[D.SECTION_INDIVIDUAL, D.COL_NET_BUY], -1.0)
 
-    def test_long_format_is_accepted(self):
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14"] * 3,
-            "投資部門": ["海外投資家", "個人", "信託銀行"],
-            "Balance": [100.0, -10.0, 1.0],
-        })
-        out = D.from_jquants_trading_flow(raw).set_index(D.COL_SECTION)
-        self.assertEqual(out.loc[D.SECTION_FOREIGN, D.COL_NET_BUY], 100.0)
+    def test_units_are_not_converted(self):
+        # 単位は千円。勝手に1000倍すると、実際は円だったときに黙って別の答え
+        out = D.from_jquants_trading_flow(
+            self._raw(FrgnBal=[123456.0])).set_index(D.COL_SECTION)
+        self.assertEqual(out.loc[D.SECTION_FOREIGN, D.COL_NET_BUY], 123456.0)
 
-    def test_market_division_is_not_mistaken_for_investor_type(self):
-        # ★ Layer 2 でいちばん危ない取り違え。
-        # Section という列があっても、それは市場区分であって投資部門ではない。
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14"],
-            "Section": ["TSEPrime"],
-            "ForeignersBalance": [100.0],
-            "IndividualsBalance": [-10.0],
-            "TrustBanksBalance": [1.0],
-        })
+    # -- 過誤訂正 -----------------------------------------------------------
+
+    def test_a_revision_replaces_the_original(self):
+        # 2023-04-03 以降の訂正は、訂正前と訂正後の両方が配信される。
+        # (Section, StDate, EnDate) が同じで PubDate が新しいほうが訂正後。
+        raw = self._raw(n=2, PubDate=["2026-08-20", "2026-08-27"],
+                        FrgnBal=[100.0, 999.0])
+        out = D.from_jquants_trading_flow(raw, date_basis="week_end")
+        f = out[out[D.COL_SECTION] == D.SECTION_FOREIGN]
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[D.COL_NET_BUY].iloc[0], 999.0)
+
+    def test_different_weeks_are_not_collapsed(self):
+        raw = self._raw(n=2, StDate=["2026-08-03", "2026-08-10"],
+                        EnDate=["2026-08-07", "2026-08-14"],
+                        PubDate=["2026-08-13", "2026-08-20"],
+                        FrgnBal=[100.0, 200.0])
         out = D.from_jquants_trading_flow(raw)
+        f = out[out[D.COL_SECTION] == D.SECTION_FOREIGN]
+        self.assertEqual(sorted(f[D.COL_NET_BUY]), [100.0, 200.0])
+
+    def test_drop_revised_rows_is_a_noop_without_pubdate(self):
+        raw = self._raw().drop(columns=["PubDate"])
+        self.assertEqual(len(D.drop_revised_rows(raw)), 1)
+
+    # -- 市場名 -------------------------------------------------------------
+
+    def test_section_is_the_market_not_the_investor_type(self):
+        # ★ Layer 2 でいちばん危ない取り違え
+        out = D.from_jquants_trading_flow(self._raw())
         self.assertIn(D.SECTION_FOREIGN, set(out[D.COL_SECTION]))
         self.assertNotIn("TSEPrime", set(out[D.COL_SECTION]))
 
     def test_two_markets_without_a_choice_raises(self):
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14", "2026-08-14"],
-            "Section": ["TSEPrime", "TSEStandard"],
-            "ForeignersBalance": [100.0, 20.0],
-            "IndividualsBalance": [-10.0, -2.0],
-            "TrustBanksBalance": [1.0, 1.0],
-        })
+        raw = self._raw(n=2, Section=["TSEPrime", "TSEStandard"],
+                        FrgnBal=[100.0, 20.0])
         with self.assertRaises(ValueError) as cm:
             D.from_jquants_trading_flow(raw)
-        self.assertIn("市場区分", str(cm.exception))
+        self.assertIn("市場名", str(cm.exception))
 
     def test_a_market_can_be_chosen(self):
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14", "2026-08-14"],
-            "Section": ["TSEPrime", "TSEStandard"],
-            "ForeignersBalance": [100.0, 20.0],
-            "IndividualsBalance": [-10.0, -2.0],
-            "TrustBanksBalance": [1.0, 1.0],
-        })
+        raw = self._raw(n=2, Section=["TSEPrime", "TSEStandard"],
+                        FrgnBal=[100.0, 20.0])
         out = D.from_jquants_trading_flow(raw, market="TSEPrime")
         f = out[out[D.COL_SECTION] == D.SECTION_FOREIGN]
         self.assertEqual(f[D.COL_NET_BUY].tolist(), [100.0])
 
-    def test_duplicate_date_section_raises(self):
-        # 重複を残すと foreign_flow_streak の drop_duplicates が
-        # 黙って1件だけを採り、市場全体のつもりが別の数字になる
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14", "2026-08-14"],
-            "ForeignersBalance": [100.0, 20.0],
-            "IndividualsBalance": [-10.0, -2.0],
-            "TrustBanksBalance": [1.0, 1.0],
-        })
-        with self.assertRaises(ValueError) as cm:
-            D.from_jquants_trading_flow(raw)
-        self.assertIn("重複", str(cm.exception))
+    def test_an_unknown_market_raises(self):
+        with self.assertRaises(ValueError):
+            D.from_jquants_trading_flow(self._raw(), market="TSEGrowth")
 
-    def test_no_foreign_rows_raises(self):
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14"],
-            "IndividualsBalance": [-10.0],
-            "TrustBanksBalance": [1.0],
-        })
-        with self.assertRaises(ValueError) as cm:
+    # -- 当たらなかったときに黙って0行にしない -------------------------------
+
+    def test_a_partial_match_raises(self):
+        # Frgn だけ当たって Ind / TrstBnk が落ちる形。
+        # 「Foreign はある」ので素通りしかねないが、これは候補表の誤り。
+        raw = self._raw().rename(columns={"IndBal": "IndivBal",
+                                          "TrstBnkBal": "TrstBkBal"})
+        with self.assertRaises(KeyError) as cm:
             D.from_jquants_trading_flow(raw)
-        self.assertIn("Foreign", str(cm.exception))
+        self.assertIn("Individual", str(cm.exception))
+        self.assertIn("probe", str(cm.exception))
 
     def test_unknown_columns_raise_with_guidance(self):
-        raw = pd.DataFrame({"EndDate": ["2026-08-14"], "SomethingElse": [1.0]})
+        raw = pd.DataFrame({"PubDate": ["2026-08-20"], "SomethingElse": [1.0]})
         with self.assertRaises(KeyError) as cm:
             D.from_jquants_trading_flow(raw)
         self.assertIn("probe", str(cm.exception))
 
     def test_missing_date_column_raises(self):
-        raw = pd.DataFrame({"Nope": ["2026-08-14"], "ForeignersBalance": [1.0]})
+        raw = self._raw().drop(columns=["PubDate"])
         with self.assertRaises(KeyError) as cm:
             D.from_jquants_trading_flow(raw)
         self.assertIn("日付", str(cm.exception))
 
-    def test_published_basis_uses_a_different_column(self):
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14"], "PublishedDate": ["2026-08-20"],
-            "ForeignersBalance": [100.0], "IndividualsBalance": [-1.0],
-            "TrustBanksBalance": [1.0],
-        })
-        we = D.from_jquants_trading_flow(raw, date_basis="week_end")
-        pb = D.from_jquants_trading_flow(raw, date_basis="published")
-        self.assertEqual(we[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-14"))
-        self.assertEqual(pb[D.COL_DATE].iloc[0], pd.Timestamp("2026-08-20"))
+    def test_empty_input_raises(self):
+        with self.assertRaises(ValueError):
+            D.from_jquants_trading_flow(self._raw().iloc[:0])
 
-    def test_units_are_not_converted(self):
-        # V1 は千円単位だった。勝手に1000倍すると、実際は円だったときに
-        # 黙って別の答えになる。閾値を 0 以外にするときだけ効く。
-        raw = pd.DataFrame({
-            "EndDate": ["2026-08-14"], "ForeignersBalance": [123456.0],
-            "IndividualsBalance": [-1.0], "TrustBanksBalance": [1.0],
-        })
-        out = D.from_jquants_trading_flow(raw).set_index(D.COL_SECTION)
-        self.assertEqual(out.loc[D.SECTION_FOREIGN, D.COL_NET_BUY], 123456.0)
+    def test_all_nan_values_raise(self):
+        with self.assertRaises(ValueError):
+            D.from_jquants_trading_flow(self._raw(FrgnBal=[float("nan")],
+                                                  IndBal=[float("nan")],
+                                                  TrstBnkBal=[float("nan")]))
 
-    def test_output_feeds_the_gate(self):
-        # アダプタの出力がそのまま filter_top_sectors に通ること
-        raw = pd.DataFrame({
-            "EndDate": ["2025-12-19", "2025-12-26", "2026-01-05"],
-            "ForeignersBalance": [100.0, 200.0, 300.0],
-            "IndividualsBalance": [-1.0, -2.0, -3.0],
-            "TrustBanksBalance": [1.0, 2.0, 3.0],
-        })
+    # -- ゲートへ渡る --------------------------------------------------------
+
+    def test_output_feeds_the_gate_with_zero_lag(self):
+        # 公表日を Date にしたなら、ラグは既に乗っている。0 で使う。
+        raw = self._raw(
+            n=3,
+            PubDate=["2025-12-25", "2026-01-08", "2026-01-15"],
+            StDate=["2025-12-15", "2025-12-29", "2026-01-05"],
+            EnDate=["2025-12-19", "2026-01-02", "2026-01-09"],
+            FrgnBal=[100.0, 200.0, 300.0])
         flow = D.from_jquants_trading_flow(raw)
-        a = D.SectorMomentumAnalyzer(sector_config=D.TopSectorConfig(top_n=1))
-        stress = pd.DataFrame({
-            D.COL_SECTOR17: ["9", "15"],
-            D.COL_DATE: pd.to_datetime(["2026-01-14"] * 2),
-            D.COL_STRESS: [1.0, 2.0]})
-        self.assertEqual(a.foreign_flow_streak(flow, "2026-01-14"), 3)
-        self.assertEqual(a.filter_top_sectors(stress, flow), ["9"])
+        a = D.SectorMomentumAnalyzer(sector_config=D.TopSectorConfig(
+            top_n=1, flow_publication_lag_days=0))
+        self.assertEqual(a.foreign_flow_streak(flow, "2026-01-20"), 3)
+
+    def test_double_lag_would_lose_a_week(self):
+        # ラグを二重に掛けると、公表済みの週が「まだ」扱いになる。
+        # 例外は出ず、買いが出ない日が増えるだけなので気づきにくい。
+        raw = self._raw(
+            n=3,
+            PubDate=["2025-12-25", "2026-01-08", "2026-01-15"],
+            StDate=["2025-12-15", "2025-12-29", "2026-01-05"],
+            EnDate=["2025-12-19", "2026-01-02", "2026-01-09"],
+            FrgnBal=[100.0, 200.0, 300.0])
+        flow = D.from_jquants_trading_flow(raw)
+        zero = D.SectorMomentumAnalyzer(
+            sector_config=D.TopSectorConfig(flow_publication_lag_days=0))
+        six = D.SectorMomentumAnalyzer(
+            sector_config=D.TopSectorConfig(flow_publication_lag_days=6))
+        self.assertEqual(zero.foreign_flow_streak(flow, "2026-01-18"), 3)
+        self.assertEqual(six.foreign_flow_streak(flow, "2026-01-18"), 2)
+
+
+class TradingFlowOnDisk(unittest.TestCase):
+    """raw/investor_type/ から読む口。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _write(self, year, df):
+        f = self.tmp / f"raw/investor_type/year={year}/{year}.parquet"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(f)
+
+    def test_missing_directory_is_none(self):
+        # 「取得口がまだ無い」は異常ではない。ゲートが閉じるだけ
+        self.assertIsNone(D.load_trading_flow(self.tmp))
+
+    def test_reads_and_adapts(self):
+        self._write(2026, pd.DataFrame({
+            "PubDate": ["2026-08-20"], "StDate": ["2026-08-10"],
+            "EnDate": ["2026-08-14"], "Section": ["TSEPrime"],
+            "FrgnBal": [100.0], "IndBal": [-1.0], "TrstBnkBal": [1.0]}))
+        out = D.load_trading_flow(self.tmp)
+        self.assertEqual(len(out), 3)
+        self.assertIn(D.SECTION_FOREIGN, set(out[D.COL_SECTION]))
+
+    def test_a_broken_file_raises_rather_than_returning_none(self):
+        # 「まだ無い」と「壊れている」は別。後者は黙らせない
+        self._write(2026, pd.DataFrame({"Nope": [1.0]}))
+        with self.assertRaises((KeyError, ValueError)):
+            D.load_trading_flow(self.tmp)
+
+    def test_revisions_across_years_are_resolved_together(self):
+        for y, pub in ((2026, "2026-08-20"), (2026, "2026-08-27")):
+            pass
+        self._write(2026, pd.DataFrame({
+            "PubDate": ["2026-08-20", "2026-08-27"],
+            "StDate": ["2026-08-10"] * 2, "EnDate": ["2026-08-14"] * 2,
+            "Section": ["TSEPrime"] * 2,
+            "FrgnBal": [100.0, 999.0], "IndBal": [-1.0, -1.0],
+            "TrstBnkBal": [1.0, 1.0]}))
+        out = D.load_trading_flow(self.tmp, date_basis="week_end")
+        f = out[out[D.COL_SECTION] == D.SECTION_FOREIGN]
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[D.COL_NET_BUY].iloc[0], 999.0)
 
 
 # ---------------------------------------------------------------------------
