@@ -28,7 +28,7 @@ on:
         required: true
         default: daily
         type: choice
-        options: [daily, master, backfill, extras, panel]
+        options: [daily, weekly, master, backfill, extras, panel, screen]
       from_year:
         description: 'backfill の開始年'
         required: false
@@ -43,6 +43,18 @@ on:
     # 21:00 JST = 12:00 UTC。平日だけ。
     # 取引カレンダーは見ていないので、祝日は空が返って何も起きない。
     - cron: '0 12 * * 1-5'
+    # 木曜 22:00 JST = 13:00 UTC。週次で動くものをまとめて取る日。
+    #
+    # ここを足すまで、定時実行は日足しか取っていなかった。schedule は
+    # inputs を持てないので cron 実行は常に daily = month（日足）で、
+    # 信用残（extras）も業種マスタ（master）も手動でしか走らない。
+    # 実測（2026-08-27）: 日足 08-21 / 信用残 08-14 / master 08-03。
+    # Layer 1 も診断B も入力は信用残なので、古いまま回り続けていた。
+    # しかも古いことは例外にならず、merge_asof が最後の値を横引きするだけ。
+    #
+    # 木曜にしたのは公表日に合わせるため。信用取引週末残高は金曜時点で
+    # 翌週水曜に、投資部門別は翌週木曜に出る。木曜の夜なら両方揃う。
+    - cron: '0 13 * * 4'
 
 permissions:
   contents: write        # data/ を push するため
@@ -54,7 +66,6 @@ concurrency:
 
 env:
   ROOT: data/jquants
-  MODE: ${{ inputs.mode || 'daily' }}
 
 jobs:
   fetch:
@@ -88,6 +99,24 @@ jobs:
           # 生データが増えると重くなるので、履歴は1コミットぶんだけ
           fetch-depth: 1
 
+      - name: 何をやるかを決める
+        id: mode
+        # ここで1回だけ決める。以前は各ステップの if: に
+        # (inputs.mode || 'daily') != 'master' && ... を書き写していたが、
+        # モードが増えるたびに全部の if: を直すことになって続かない。
+        #
+        # schedule は inputs を持てないので、どの cron から来たかで見分ける。
+        run: |
+          m="${{ inputs.mode }}"
+          if [ -z "$m" ]; then
+            case "${{ github.event.schedule }}" in
+              '0 13 * * 4') m=weekly ;;   # 木曜。週次データをまとめて
+              *)            m=daily ;;    # 平日夜。日足だけ
+            esac
+          fi
+          echo "mode=$m" >> "$GITHUB_OUTPUT"
+          echo "モード: $m"
+
       - name: git の名乗りを決めておく
         run: |
           # コマンドごとに -c で渡していたら、2018年の commit で
@@ -120,6 +149,7 @@ jobs:
 
       - name: 取得する
         env:
+          MODE: ${{ steps.mode.outputs.mode }}
           JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
           JQUANTS_API: ${{ secrets.JQUANTS_API }}
           Y0: ${{ inputs.from_year }}
@@ -160,6 +190,25 @@ jobs:
               python python/jquants_fetch.py month \
                 --root "${ROOT}" --year "$(date -u +%Y)" --month "$(date -u +%-m)"
               ;;
+            weekly)
+              # 週次で更新されるものをまとめて。ここが無いと信用残と
+              # 業種マスタが手動でしか更新されず、スクリーニングが
+              # 古いデータで回り続ける（例外は出ない）。
+              #
+              # 1つ取るたびに push する。途中で切れても取れたぶんは残る。
+              # backfill と同じ考え方。
+              python python/jquants_fetch.py month \
+                --root "${ROOT}" --year "$(date -u +%Y)" --month "$(date -u +%-m)"
+              push_now "daily_quotes"
+              # 業種変更と上場廃止は後から復元できないので、株価より優先
+              python python/jquants_fetch.py master --root "${ROOT}" --from 2016-01-01
+              push_now "master"
+              python python/jquants_fetch.py extras --root "${ROOT}" --from 2016-01-01
+              push_now "extras"
+              ;;
+            screen)
+              echo "スクリーニングだけ回します（取得はしません）"
+              ;;
             master)
               # 株価より優先度が高い。業種変更と上場廃止は後から復元できない
               python python/jquants_fetch.py master --root "${ROOT}" --from 2016-01-01
@@ -183,14 +232,16 @@ jobs:
           esac
 
       - name: 業種別パネルと CSV を作る
-        if: ${{ (inputs.mode || 'daily') != 'master' && (inputs.mode || 'daily') != 'extras' }}
+        if: ${{ !contains(fromJSON('["master","extras","screen"]'), steps.mode.outputs.mode) }}
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
           # 各時点の業種コードで as-of 結合する（仕様書 §4-2）。
-          # daily は差分更新。backfill と panel は全部組み直す。
+          # daily と weekly は差分更新。backfill と panel は全部組み直す。
           case "${MODE}" in
-            daily) APPEND=--append ;;
-            *)     APPEND= ;;
+            daily|weekly) APPEND=--append ;;
+            *)            APPEND= ;;
           esac
           python python/jquants_fetch.py panel --root "${ROOT}" --sector sector17 ${APPEND}
           python python/jquants_fetch.py csv   --root "${ROOT}" \
@@ -210,6 +261,13 @@ jobs:
         # 銘柄名も入っておらず、17業種の構成比・広がり・集中度だけである。
         # 生の売買代金は data/jquants/ に置いたままで、こちらは private のまま。
         #
+        # ★ 買い推奨リスト（demand_flow_buy.csv）はここでは配らない。
+        #   銘柄コードを持つので、public な playbench に置くと
+        #   J-Quants 由来の銘柄別データの再配布になる（利用規約での可否は
+        #   仕様書 §10 で未確認）。加えて、投資判断のリストを公開の場に
+        #   出すことになる。配布物を増やすときは「業種より細かい粒度は
+        #   出さない」を境界にする。
+        #
         # GITHUB_TOKEN は自分のリポジトリにしか書けないので、別に要る。
         #   Settings → Secrets and variables → Actions → New repository secret
         #     名前  PLAYBENCH_TOKEN
@@ -217,7 +275,7 @@ jobs:
         #           Repository access: shunshun0904/playbench のみ
         #           Permissions: Contents → Read and write
         # 無ければ黙って飛ばす。取得そのものは止めない。
-        if: ${{ (inputs.mode || 'daily') != 'master' && (inputs.mode || 'daily') != 'extras' }}
+        if: ${{ !contains(fromJSON('["master","extras","screen"]'), steps.mode.outputs.mode) }}
         env:
           PLAYBENCH_TOKEN: ${{ secrets.PLAYBENCH_TOKEN }}
         run: |
@@ -289,7 +347,53 @@ jobs:
           echo "::error::playbench への push に失敗しました"
           exit 1
 
+      - name: 買い推奨リストを出す（3レイヤー）
+        # 需給フロー投資システム（python/demand_flow.py）。
+        # Layer 1（業種別の信用需給ストレス）→ Layer 2（海外投資家の
+        # 3週連続買い越し）→ Layer 3（POC と3段階診断）を1本に通す。
+        #
+        # master と extras と backfill では回さない。backfill は途中経過の
+        # データで診断することになるため。
+        #
+        # 出力は ${ROOT}/processed/ に書く。次のステップの git add -A が
+        # 拾ってコミットするので、ここでは push しない（再試行の仕組みを
+        # 2つ持たない）。
+        if: ${{ contains(fromJSON('["daily","weekly","panel","screen"]'), steps.mode.outputs.mode) }}
+        run: |
+          set -euo pipefail
+          OUT="${ROOT}/processed/demand_flow_buy.csv"
+          ALL="${ROOT}/processed/demand_flow_all.csv"
+
+          # --years は渡さない。lookback と信用残の52週から逆算する
+          # 既定に任せる（1月に人が直す作業を復活させない）。
+          #
+          # ゲートが閉じて0件になるのは異常ではない ── Fail-Safe の
+          # 設計どおり。だからステップは落とさない。ただし「なぜ閉じたか」は
+          # 必ず要約に出す。取得口が無いのか、売り越しなのか、公表が3週に
+          # 足りないのかは、運用上まったく別の話である。
+          python python/demand_flow.py screen \
+            --root "${ROOT}" --out "${OUT}" --out-all "${ALL}" \
+            | tee /tmp/screen.log
+
+          {
+            echo "### 需給フロー（3レイヤー）"
+            echo ""
+            echo '```'
+            sed -n '1,10p' /tmp/screen.log
+            echo '```'
+            echo ""
+            echo "⚠ これは「エントリーの失敗を減らす」ためのリストです。"
+            echo "リターンの上乗せはバックテストで確認できていません"
+            echo "（docs/demand_flow_spec.md C.9）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f "${OUT}" ] && [ "$(wc -l < "${OUT}")" -le 1 ]; then
+            echo "::notice::買い推奨は 0 件です。要約でゲートの理由を確認してください。"
+          fi
+
       - name: 置いたものを push する
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
           git add -A "${ROOT}"
@@ -333,4 +437,24 @@ jobs:
           name: panel-sector17
           path: data/jquants/processed/panel_sector17.csv
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: 買い推奨リストを artifact にも出す
+        # 銘柄コードを持つ。private のときだけ。public では絶対に出さない。
+        #
+        # 診断を回したモードだけに絞る。always() だけにすると、master や
+        # extras の実行でも前回のコミットに残っている古いリストを
+        # artifact に上げてしまい、いつのものか分からなくなる。
+        if: >-
+          ${{ always()
+              && github.event.repository.visibility == 'private'
+              && contains(fromJSON('["daily","weekly","panel","screen"]'),
+                          steps.mode.outputs.mode) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: demand-flow-buy
+          path: |
+            data/jquants/processed/demand_flow_buy.csv
+            data/jquants/processed/demand_flow_all.csv
+          if-no-files-found: ignore
           retention-days: 30

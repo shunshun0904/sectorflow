@@ -675,6 +675,74 @@ ok("ENDPOINTS は全部 ENDPOINT_CANDIDATES に載っている",
    f"候補に無い: {sorted(set(J.ENDPOINTS) - set(J.ENDPOINT_CANDIDATES))}")
 
 # ═══════════════════════════════════════════════════════════════════════
+head("9. 取得ワークフローの形")
+
+# ここは YAML なので実行しないと分からない箇所が多い。それでも
+# 「モードの一覧」と「どのステップがどのモードで動くか」だけは
+# 静的に確かめられる。食い違うと、定時実行が黙って別のことをする。
+
+try:
+    import yaml as _yaml
+    WF = Path(__file__).resolve().parent.parent / ".github/workflows/jquants-fetch.yml"
+    wf = _yaml.safe_load(WF.read_text(encoding="utf-8"))
+    steps = wf["jobs"]["fetch"]["steps"]
+    by_name = {s.get("name"): s for s in steps if s.get("name")}
+    names = [s.get("name") or s.get("uses") for s in steps]
+
+    modes = wf[True]["workflow_dispatch"]["inputs"]["mode"]["options"]
+    crons = [c["cron"] for c in wf[True]["schedule"]]
+
+    ok("weekly モードがある", "weekly" in modes, modes)
+    ok("screen モードがある", "screen" in modes, modes)
+
+    # 週次データ（信用残・master）を取る定時実行があること。
+    # これが無いと、定時実行は日足しか取らず、Layer 1 も診断B も
+    # 古い信用残で回り続ける（例外は出ない）。
+    ok("週1回の定時実行がある", any(c.split()[-1] in "0123456" and
+                                    c.split()[4] != "*" for c in crons), crons)
+
+    # mode を1箇所で決めていること
+    ok("モードを決めるステップがある", "何をやるかを決める" in by_name)
+    resolver = by_name.get("何をやるかを決める", {})
+    ok("そのステップに id がある", resolver.get("id") == "mode")
+    ok("cron から weekly を選んでいる", "weekly" in (resolver.get("run") or ""))
+
+    # スクリーニングは push より前。あとから git add -A で拾わせるため
+    scr, push = "買い推奨リストを出す（3レイヤー）", "置いたものを push する"
+    ok("スクリーニングのステップがある", scr in by_name)
+    ok("スクリーニングは push より前にある",
+       scr in names and push in names and names.index(scr) < names.index(push),
+       f"{names.index(scr) if scr in names else '?'} < {names.index(push) if push in names else '?'}")
+
+    run = by_name.get(scr, {}).get("run", "")
+    # コメント行を落としてから見る。落とさないと「--years は渡さない」と
+    # 書いたコメント自体に引っかかる（実際に引っかかった）。
+    cmd = "\n".join(l for l in run.splitlines() if not l.strip().startswith("#"))
+    ok("出力は ROOT/processed/ に書く", "${ROOT}/processed/demand_flow_buy.csv" in cmd)
+    ok("--years を渡していない（既定に任せる）", "--years" not in cmd,
+       "渡すと1月に人が直す作業が復活する")
+
+    # 買い推奨は playbench に配らない。銘柄コードを持つため
+    dist = by_name.get("playbench へ配る", {}).get("run", "")
+    ok("買い推奨を playbench に配っていない", "demand_flow" not in dist)
+
+    # artifact は private のときだけ
+    art = by_name.get("買い推奨リストを artifact にも出す", {})
+    ok("買い推奨の artifact は private のときだけ",
+       "visibility == 'private'" in str(art.get("if", "")))
+
+    # MODE を使うステップは env で受け取っていること。
+    # 以前は job レベルの env に置いていたが、cron から来たモードを
+    # 反映できないので step の env に移した。取りこぼすと空文字になり、
+    # case がどれにも当たらず黙って何もしない。
+    missing = [s.get("name") for s in steps
+               if "MODE" in (s.get("run") or "")
+               and "MODE" not in (s.get("env") or {})]
+    ok("MODE を使うステップは env で受け取っている", not missing, missing)
+except ImportError:
+    ok("PyYAML が無いので飛ばした", True, "pip install pyyaml で有効になる")
+
+# ═══════════════════════════════════════════════════════════════════════
 print("\n" + "═" * 62)
 if BAD:
     print(f"❌ {BAD} 件が通らなかった")

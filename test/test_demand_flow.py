@@ -1255,6 +1255,92 @@ class TrendWindowShortfall(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 読み込む年の既定と、量が足りているかの確認
+#
+# 「今年と去年」で固定していたときは、1月に余裕がほぼ無かった。
+# 実測（1月15日）で営業日251日／必要250日、信用残52週／必要52週。
+# 祝日が1日増えるだけで診断が出なくなる細さだった。
+# ---------------------------------------------------------------------------
+
+class DefaultYears(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self._orig = D._latest_data_date
+
+    def tearDown(self):
+        D._latest_data_date = self._orig
+
+    def _anchor(self, when):
+        D._latest_data_date = lambda root, w=when: pd.Timestamp(w)
+
+    def test_january_widens_to_three_years(self):
+        self._anchor("2027-01-05")
+        self.assertEqual(D.default_years(self.tmp), [2025, 2026, 2027])
+
+    def test_mid_year_stays_at_two(self):
+        self._anchor("2026-08-26")
+        self.assertEqual(D.default_years(self.tmp), [2025, 2026])
+
+    def test_a_longer_lookback_reaches_further_back(self):
+        # 2年ぶん（500営業日）の価格帯別出来高を見るなら、もっと要る
+        self._anchor("2026-08-26")
+        self.assertEqual(D.default_years(self.tmp, lookback=500),
+                         [2024, 2025, 2026])
+
+    def test_the_anchor_is_the_data_not_today(self):
+        # 「今日」を基準にすると、正月三が日は当年のファイルがまだ無く
+        # 定時実行が3日続けて赤くなる
+        self._anchor("2026-08-26")
+        got = D.default_years(self.tmp)
+        self.assertNotIn(pd.Timestamp.today().year + 1, got)
+
+    def test_latest_data_date_reads_the_newest_year(self):
+        for y, day in ((2025, "2025-12-30"), (2026, "2026-08-26")):
+            f = self.tmp / f"raw/daily_quotes/year={y}/{y}.parquet"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame({"Date": [day], "Code": ["10000"]}).to_parquet(f)
+        D._latest_data_date = self._orig
+        self.assertEqual(D._latest_data_date(self.tmp),
+                         pd.Timestamp("2026-08-26"))
+
+
+class EnoughHistory(unittest.TestCase):
+    """量が足りないまま通すと、全銘柄 UNKNOWN で買い推奨が0件になる。
+
+    そこは相場の話ではなく読み込みの設定ミスなので、例外にする。
+    黙って0件を返すと、ゲートが閉じたのと見分けがつかない。
+    """
+
+    def _frames(self, n_days, n_weeks):
+        dates = pd.bdate_range("2025-01-06", periods=n_days)
+        prices = price_frame("10000", dates, [100.0] * n_days, [1.0] * n_days)
+        weeks = pd.date_range(end=dates[-1], periods=max(n_weeks, 1), freq="W-FRI")
+        margins = pd.DataFrame({
+            D.COL_CODE: "10000", D.COL_DATE: weeks,
+            D.COL_MARGIN_BUY: [1.0] * len(weeks),
+            D.COL_MARGIN_SELL: [0.0] * len(weeks)})
+        return prices, margins
+
+    def test_enough_passes(self):
+        p, m = self._frames(400, 60)
+        D._require_enough_history(p, m, lookback=250)   # 例外が出なければよい
+
+    def test_too_few_days_raises(self):
+        p, m = self._frames(60, 60)
+        with self.assertRaises(ValueError) as cm:
+            D._require_enough_history(p, m, lookback=250)
+        self.assertIn("株価", str(cm.exception))
+
+    def test_too_few_margin_weeks_raises(self):
+        p, m = self._frames(400, 30)
+        with self.assertRaises(ValueError) as cm:
+            D._require_enough_history(p, m, lookback=250)
+        self.assertIn("UNKNOWN", str(cm.exception))
+
+
+# ---------------------------------------------------------------------------
 # 端から端まで（見本データ）
 # ---------------------------------------------------------------------------
 

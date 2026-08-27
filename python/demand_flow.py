@@ -1444,6 +1444,72 @@ def load_jquants_frames(
 # 後ろに1ステップ足せばよい（投資部門別情報の取得口ができてから）。
 # ---------------------------------------------------------------------------
 
+def _latest_data_date(root: str | Path) -> pd.Timestamp:
+    """ディスクにある日足の、最後の年から日付を1つ取る。
+
+    「今日」を基準にしない。正月三日は year=<今年>/ がまだ存在せず、
+    _read_years が正しく例外を出すが、定時実行が3日続けて赤くなるのは
+    運用の雑音でしかない。実データの最終日を基準にすれば起きない。
+    """
+    quotes = Path(root) / "raw" / "daily_quotes"
+    years = sorted(int(d.name.split("=")[1]) for d in quotes.glob("year=*"))
+    if not years:
+        raise FileNotFoundError(f"{quotes} に日足がありません。")
+    for y in reversed(years):
+        parts = sorted(quotes.glob(f"year={y}/*.parquet"))
+        if not parts:
+            continue
+        last = max(pd.read_parquet(f, columns=["Date"])["Date"].max()
+                   for f in parts)
+        return pd.Timestamp(str(last))
+    raise FileNotFoundError(f"{quotes} に読めるファイルがありません。")
+
+
+def default_years(root: str | Path, lookback: int = 250,
+                  trend_weeks: int = 52) -> list[int]:
+    """何年ぶん読めばよいかを、必要な暦日数から逆算する。
+
+    「今年と去年」で固定していたときは、1月に余裕がほぼ無かった。
+    実測（1月15日時点）で営業日251日／必要250日、信用残52週／必要52週。
+    祝日が1日増えるだけで診断が出なくなる細さだった。
+
+    要るのは次の長いほう。
+      価格帯別出来高   lookback 営業日 ≒ 1.45倍の暦日
+      信用残のトレンド trend_weeks 週
+    それに公表ラグと年末年始のぶんを足す。
+    """
+    need_days = max(int(lookback * 1.45), trend_weeks * 7) + 30
+    anchor = _latest_data_date(root)
+    first = anchor - pd.Timedelta(days=need_days)
+    return list(range(first.year, anchor.year + 1))
+
+
+def _require_enough_history(prices: pd.DataFrame, margins: pd.DataFrame,
+                            lookback: int, trend_weeks: int = 52) -> None:
+    """読めた量が足りているかを確かめる。
+
+    年が揃っていても、中身が足りているとは限らない。とくに信用残は
+    52週に足りなくても classify_margin_trend が UNKNOWN を返すだけなので、
+    「全銘柄が UNKNOWN ＝ 買い推奨が永久に0件」が静かに起きる。
+    そこは読み込みの設定ミスなので、例外にする。
+    """
+    span = (_to_ns(prices[COL_DATE]).max() - _to_ns(prices[COL_DATE]).min()).days
+    need_days = max(int(lookback * 1.45), trend_weeks * 7)
+    if span < need_days:
+        raise ValueError(
+            f"読み込めた株価が {span} 日ぶんしかありません（必要 {need_days} 日）。"
+            f" lookback={lookback} と信用残の {trend_weeks} 週に足りません。"
+            " --years で年を足してください。"
+        )
+    n_weeks = margins[COL_DATE].nunique()
+    if n_weeks < trend_weeks:
+        raise ValueError(
+            f"信用残高が {n_weeks} 週ぶんしかありません（{trend_weeks} 週必要）。"
+            " このままだと全銘柄の信用残の水準が UNKNOWN になり、"
+            " 買い推奨が0件のまま静かに終わります。"
+        )
+
+
 def screen_from_disk(
     root: str | Path,
     years: Iterable[int] | None = None,
@@ -1466,11 +1532,10 @@ def screen_from_disk(
         「確認できない」＝ ゲートを閉じる。--no-gate で外せる。
     """
     if years is None:
-        this = pd.Timestamp.today().year
-        # 価格帯別出来高に lookback 日、平常時に1年。2年ぶん読めば足りる。
-        years = [this - 1, this]
+        years = default_years(root, lookback)
 
     frames = load_jquants_frames(root, years)
+    _require_enough_history(frames["prices"], frames["margins"], lookback)
 
     flow = None
     if trading_flow_csv is not None:
