@@ -743,6 +743,13 @@ try:
     ok("全期間の取り直しは手動モードに残っている",
        "--from 2016-01-01" in fetch, "master / extras モード")
 
+    # 取得したらすぐ push する。最後の push ステップはスクリーニングの
+    # 後ろにあるので、そこまで待つと診断が落ちたときに取得が捨てられる。
+    for m in ("backfill", "weekly", "flow"):
+        blk = fetch.split(f"{m})")[1].split(";;")[0] if f"{m})" in fetch else ""
+        ok(f"{m} は取得したらすぐ push する", "push_now" in blk,
+           "落ちたときに取得ぶんが捨てられる")
+
     # MODE を使うステップは env で受け取っていること。
     # 以前は job レベルの env に置いていたが、cron から来たモードを
     # 反映できないので step の env に移した。取りこぼすと空文字になり、

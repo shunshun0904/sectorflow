@@ -227,7 +227,13 @@ jobs:
               ;;
             flow)
               # 投資部門別情報だけ。10年ぶんを入れ直すときはこちら。
+              #
+              # 取ったらすぐ push する。ここで push しないと、後続の
+              # スクリーニングが落ちたときに10年ぶんの取得がまるごと
+              # 捨てられる（最後の push ステップはスクリーニングの後にある）。
+              # backfill と weekly が1つ取るたびに push しているのと同じ理由。
               python python/jquants_fetch.py flow --root "${ROOT}" --from 2016-01-01
+              push_now "investor_type"
               ;;
             screen)
               echo "スクリーニングだけ回します（取得はしません）"
