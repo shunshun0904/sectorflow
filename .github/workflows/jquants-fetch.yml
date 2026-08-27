@@ -197,13 +197,28 @@ jobs:
               #
               # 1つ取るたびに push する。途中で切れても取れたぶんは残る。
               # backfill と同じ考え方。
+              #
+              # ★ 10年ぶんを取り直さない。理由が2つある。
+              #
+              # 1. 時間。最初にこれを回したとき74分かかり、その大半は
+              #    master が10年ぶんの月次スナップショット120回を取り直して
+              #    「変わっていない」を確認するだけの往復だった。
+              # 2. 10年ローリング（仕様書 §3.3）で古い側は取り直せない。
+              #    write_year が併合するので消えはしないが、取りに行く意味も無い。
+              #
+              # 直近3か月ぶんだけ見る。信用残は週次、master は月次なので
+              # これで取りこぼさない。全期間の取り直しが要るときは
+              # master / extras モードを手動で回す。
+              SINCE="$(date -u -d '3 months ago' +%Y-%m-%d)"
+              echo "週次更新: ${SINCE} 以降を見ます"
+
               python python/jquants_fetch.py month \
                 --root "${ROOT}" --year "$(date -u +%Y)" --month "$(date -u +%-m)"
               push_now "daily_quotes"
               # 業種変更と上場廃止は後から復元できないので、株価より優先
-              python python/jquants_fetch.py master --root "${ROOT}" --from 2016-01-01
+              python python/jquants_fetch.py master --root "${ROOT}" --from "${SINCE}"
               push_now "master"
-              python python/jquants_fetch.py extras --root "${ROOT}" --from 2016-01-01
+              python python/jquants_fetch.py extras --root "${ROOT}" --from "${SINCE}"
               push_now "extras"
               ;;
             screen)

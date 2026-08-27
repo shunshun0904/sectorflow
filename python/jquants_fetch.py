@@ -668,6 +668,54 @@ def write_month(df: pd.DataFrame, dirpath: Path, year: int, month: int) -> Path:
     return path
 
 
+# 年ファイルの重複判定に使う鍵。データセットごとに違う。
+# margin_weekly は銘柄別（Date, Code）、short_ratio は33業種別（Date, S33）。
+# 鍵が無いデータセットは全列で重複を見る。
+YEAR_FILE_KEYS = {
+    "short_ratio":  ("Date", "S33"),
+    "margin_weekly": ("Date", "Code"),
+}
+
+
+def write_year(df: pd.DataFrame, dirpath: Path, year: int,
+               dataset: str | None = None, verbose: bool = True) -> Path:
+    """年次ファイルとして書き出す（既存があれば併合して重複排除）。
+
+    ★ ここを素の to_parquet にしてはいけない。
+
+    J-Quants は10年ローリング（仕様書 §3.3）なので、同じ `--from` で
+    取り直しても古い側は返ってこなくなる。上書きすると、手元にあって
+    API からはもう取れない行が消える。実際に消えた:
+
+        margin_weekly 2016   72,261行 → 68,459行   開始 08-26 → 09-02
+        short_ratio   2016    3,026行 →  2,856行   開始 08-22 → 08-29
+
+    週次で回すと毎週1週ぶん削れていく。write_month と同じ併合にする。
+    """
+    path = _year_file(dirpath, year)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    n_old = 0
+    if path.exists():
+        old = pd.read_parquet(path)
+        n_old = len(old)
+        df = pd.concat([old, df], ignore_index=True)
+
+    keys = YEAR_FILE_KEYS.get(dataset or "", ())
+    subset = [c for c in keys if c in df.columns]
+    df = df.drop_duplicates(subset=subset or None, keep="last")
+
+    if n_old and len(df) < n_old:
+        # 併合しているので減るはずがない。減ったら鍵の取り違えを疑う。
+        print(f"::warning::{path} が {n_old} → {len(df)} 行に減りました。"
+              f" 重複判定の鍵 {subset} が実物と合っていない可能性があります。")
+
+    df.to_parquet(path, index=False, compression="zstd")
+    if verbose and n_old:
+        print(f"     （既存 {n_old} 行と併合 → {len(df)} 行）")
+    return path
+
+
 def compact_year(dirpath: Path, year: int, delete_months: bool = False) -> Path:
     """確定した年の月次ファイルを年次1ファイルにまとめる。
 
@@ -830,6 +878,9 @@ def fetch_simple_range(
     日次ループではなく from/to を投げられるなら1回で済むが、
     パラメータ名が未確認なので、まず from/to を試して、
     駄目なら日付ループに落とす。
+
+    書き出しは write_year（併合）で行う。10年ローリングなので、
+    取り直すと古い側が返ってこなくなる。上書きすると消える。
     """
     paths = storage_paths(root)
     key = {"short_ratio": "raw_short", "margin_weekly": "raw_margin"}[dataset]
@@ -848,13 +899,12 @@ def fetch_simple_range(
             col = COLUMNS["date"]
             df["_y"] = df[col].astype(str).str.slice(0, 4).astype(int)
             for y, g in df.groupby("_y"):
-                p = _year_file(outdir, int(y))
-                p.parent.mkdir(parents=True, exist_ok=True)
-                g.drop(columns=["_y"]).to_parquet(p, index=False, compression="zstd")
+                if verbose:
+                    print(f"  -> year={y} ({len(g)}行)")
+                p = write_year(g.drop(columns=["_y"]), outdir, int(y),
+                               dataset=dataset, verbose=verbose)
                 log_fetch(paths["meta"], {"dataset": dataset, "year": int(y),
                                           "rows": len(g), "path": str(p)})
-                if verbose:
-                    print(f"  -> {p} ({len(g)}行)")
             return
 
     # 日付ループに落とす
@@ -876,11 +926,10 @@ def fetch_simple_range(
         col = COLUMNS["date"]
         allg["_y"] = allg[col].astype(str).str.slice(0, 4).astype(int)
         for y, g in allg.groupby("_y"):
-            p = _year_file(outdir, int(y))
-            p.parent.mkdir(parents=True, exist_ok=True)
-            g.drop(columns=["_y"]).to_parquet(p, index=False, compression="zstd")
             if verbose:
-                print(f"  -> {p} ({len(g)}行)")
+                print(f"  -> year={y} ({len(g)}行)")
+            write_year(g.drop(columns=["_y"]), outdir, int(y),
+                       dataset=dataset, verbose=verbose)
 
 
 def fetch_master_snapshots(

@@ -731,6 +731,18 @@ try:
     ok("買い推奨の artifact は private のときだけ",
        "visibility == 'private'" in str(art.get("if", "")))
 
+    # weekly は10年ぶんを取り直さない。取り直すと74分かかるうえ、
+    # 10年ローリングで古い側は取り直せない（write_year が併合するので
+    # 消えはしないが、取りに行く意味も無い）。
+    fetch = by_name.get("取得する", {}).get("run", "")
+    weekly_block = fetch.split("weekly)")[1].split(";;")[0] if "weekly)" in fetch else ""
+    ok("weekly がある", bool(weekly_block))
+    ok("weekly は10年を取り直さない", "2016-01-01" not in weekly_block,
+       "--from 2016-01-01 が残っている")
+    ok("weekly は直近だけを見る", "SINCE" in weekly_block)
+    ok("全期間の取り直しは手動モードに残っている",
+       "--from 2016-01-01" in fetch, "master / extras モード")
+
     # MODE を使うステップは env で受け取っていること。
     # 以前は job レベルの env に置いていたが、cron から来たモードを
     # 反映できないので step の env に移した。取りこぼすと空文字になり、
@@ -741,6 +753,82 @@ try:
     ok("MODE を使うステップは env で受け取っている", not missing, missing)
 except ImportError:
     ok("PyYAML が無いので飛ばした", True, "pip install pyyaml で有効になる")
+
+# ═══════════════════════════════════════════════════════════════════════
+head("10. 取り直しで古い行が消えないこと（10年ローリング）")
+
+# J-Quants は10年ローリング（仕様書 §3.3）なので、同じ --from で取り直しても
+# 窓から外れた古い側は返ってこない。素の to_parquet で上書きすると、
+# 手元にあって API からはもう取れない行が消える。実際に消えた:
+#
+#   margin_weekly 2016   72,261行 → 68,459行   開始 08-26 → 09-02
+#   short_ratio   2016    3,026行 →  2,856行   開始 08-22 → 08-29
+#
+# 週次で回すと毎週1週ぶん削れていく。バックテストはこの歴史に乗っている。
+
+root = Path(tempfile.mkdtemp(prefix="jq-roll-"))
+try:
+    paths = J.storage_paths(root)
+    outdir = paths["raw_margin"]
+
+    # いま手元にあるもの: 2016-08-26 から
+    have = pd.DataFrame({
+        "Date": ["2016-08-26", "2016-09-02", "2016-09-09"],
+        "Code": ["10000"] * 3,
+        "LongVol": [100.0, 200.0, 300.0],
+        "ShrtVol": [1.0, 2.0, 3.0],
+    })
+    J.write_year(have, outdir, 2016, dataset="margin_weekly", verbose=False)
+
+    # 10年が過ぎて、API は 2016-09-02 以降しか返さなくなった
+    now_returns = pd.DataFrame({
+        "Date": ["2016-09-02", "2016-09-09", "2016-09-16"],
+        "Code": ["10000"] * 3,
+        "LongVol": [200.0, 300.0, 400.0],
+        "ShrtVol": [2.0, 3.0, 4.0],
+    })
+    J.write_year(now_returns, outdir, 2016, dataset="margin_weekly", verbose=False)
+
+    got = pd.read_parquet(J._year_file(outdir, 2016))
+    ok("窓から外れた古い行が残る（2016-08-26）",
+       "2016-08-26" in set(got["Date"]), sorted(got["Date"]))
+    ok("新しく取れた行も入る（2016-09-16）",
+       "2016-09-16" in set(got["Date"]))
+    ok("行が減らない", len(got) == 4, f"{len(got)} 行")
+
+    # 同じものをもう一度。増えてはいけない
+    J.write_year(now_returns, outdir, 2016, dataset="margin_weekly", verbose=False)
+    again = pd.read_parquet(J._year_file(outdir, 2016))
+    ok("同じ内容を書き直しても増えない", len(again) == 4, f"{len(again)} 行")
+
+    # 値が変わったら後勝ち。行は増えない
+    revised = now_returns.copy()
+    revised["LongVol"] = [999.0, 300.0, 400.0]
+    J.write_year(revised, outdir, 2016, dataset="margin_weekly", verbose=False)
+    rev = pd.read_parquet(J._year_file(outdir, 2016)).set_index("Date")
+    ok("同じ鍵で値が違えば後勝ち", float(rev.loc["2016-09-02", "LongVol"]) == 999.0)
+    ok("後勝ちでも行は増えない", len(rev) == 4, f"{len(rev)} 行")
+
+    # short_ratio は33業種別。鍵が [Date, S33] になっていること。
+    # ここを [Date, Code] のままにすると、Code 列が無いので鍵が空になり、
+    # 全列一致でしか重複を落とせず、値が改訂された行が二重に残る。
+    sdir = paths["raw_short"]
+    s1 = pd.DataFrame({"Date": ["2016-08-22", "2016-08-29"],
+                       "S33": ["0050", "0050"], "SellExShortVa": [1.0, 2.0]})
+    J.write_year(s1, sdir, 2016, dataset="short_ratio", verbose=False)
+    s2 = pd.DataFrame({"Date": ["2016-08-29"], "S33": ["0050"],
+                       "SellExShortVa": [22.0]})     # 改訂
+    J.write_year(s2, sdir, 2016, dataset="short_ratio", verbose=False)
+    sg = pd.read_parquet(J._year_file(sdir, 2016))
+    ok("short_ratio も古い行が残る", "2016-08-22" in set(sg["Date"]))
+    ok("short_ratio の改訂は後勝ちで行が増えない", len(sg) == 2,
+       f"{len(sg)} 行 / {sg.to_dict('records')}")
+
+    ok("鍵の表に両データセットが載っている",
+       set(J.YEAR_FILE_KEYS) >= {"short_ratio", "margin_weekly"},
+       sorted(J.YEAR_FILE_KEYS))
+finally:
+    shutil.rmtree(root, ignore_errors=True)
 
 # ═══════════════════════════════════════════════════════════════════════
 print("\n" + "═" * 62)
