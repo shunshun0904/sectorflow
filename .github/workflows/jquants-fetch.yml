@@ -183,11 +183,16 @@ jobs:
             echo "::error::push できませんでした（${1}）"; return 1
           }
 
+          # python -u（バッファ無し）で呼ぶ。
+          # Actions のランナーは TTY ではないので、既定だと stdout が
+          # ブロックバッファされ、走っている間ずっと何も出ない。
+          # run #15 でそれを「ハングしている」と読み違えて中断し、
+          # 診断に使えたはずのログを自分で消した。
           case "${MODE}" in
             daily)
               # 当月を叩き直すが、取れている日は飛ばす。
               # こうしておくと、落ちた日や祝日明けの穴が自動で埋まる。
-              python python/jquants_fetch.py month \
+              python -u python/jquants_fetch.py month \
                 --root "${ROOT}" --year "$(date -u +%Y)" --month "$(date -u +%-m)"
               ;;
             weekly)
@@ -212,17 +217,17 @@ jobs:
               SINCE="$(date -u -d '3 months ago' +%Y-%m-%d)"
               echo "週次更新: ${SINCE} 以降を見ます"
 
-              python python/jquants_fetch.py month \
+              python -u python/jquants_fetch.py month \
                 --root "${ROOT}" --year "$(date -u +%Y)" --month "$(date -u +%-m)"
               push_now "daily_quotes"
               # 業種変更と上場廃止は後から復元できないので、株価より優先
-              python python/jquants_fetch.py master --root "${ROOT}" --from "${SINCE}"
+              python -u python/jquants_fetch.py master --root "${ROOT}" --from "${SINCE}"
               push_now "master"
-              python python/jquants_fetch.py extras --root "${ROOT}" --from "${SINCE}"
+              python -u python/jquants_fetch.py extras --root "${ROOT}" --from "${SINCE}"
               push_now "extras"
               # Layer 2。extras に相乗りさせない ── ここが落ちても
               # short_ratio と margin_weekly の取得は済んでいる。
-              python python/jquants_fetch.py flow --root "${ROOT}" --from "${SINCE}"
+              python -u python/jquants_fetch.py flow --root "${ROOT}" --from "${SINCE}"
               push_now "investor_type"
               ;;
             flow)
@@ -232,7 +237,7 @@ jobs:
               # スクリーニングが落ちたときに10年ぶんの取得がまるごと
               # 捨てられる（最後の push ステップはスクリーニングの後にある）。
               # backfill と weekly が1つ取るたびに push しているのと同じ理由。
-              python python/jquants_fetch.py flow --root "${ROOT}" --from 2016-01-01
+              python -u python/jquants_fetch.py flow --root "${ROOT}" --from 2016-01-01
               push_now "investor_type"
               ;;
             screen)
@@ -240,17 +245,17 @@ jobs:
               ;;
             master)
               # 株価より優先度が高い。業種変更と上場廃止は後から復元できない
-              python python/jquants_fetch.py master --root "${ROOT}" --from 2016-01-01
+              python -u python/jquants_fetch.py master --root "${ROOT}" --from 2016-01-01
               ;;
             extras)
-              python python/jquants_fetch.py extras --root "${ROOT}" --from 2016-01-01
+              python -u python/jquants_fetch.py extras --root "${ROOT}" --from 2016-01-01
               ;;
             backfill)
               # 1年ずつ回して、終わるたびに push する。
               # 6時間で切れても、次回は取れているぶんを飛ばして続きから。
               for y in $(seq "${Y0}" "${Y1}"); do
                 echo "::group::${y}"
-                python python/jquants_fetch.py bulk --root "${ROOT}" --from "${y}" --to "${y}"
+                python -u python/jquants_fetch.py bulk --root "${ROOT}" --from "${y}" --to "${y}"
                 push_now "daily_quotes ${y}"
                 echo "::endgroup::"
               done
@@ -272,14 +277,14 @@ jobs:
             daily|weekly) APPEND=--append ;;
             *)            APPEND= ;;
           esac
-          python python/jquants_fetch.py panel --root "${ROOT}" --sector sector17 ${APPEND}
-          python python/jquants_fetch.py csv   --root "${ROOT}" \
+          python -u python/jquants_fetch.py panel --root "${ROOT}" --sector sector17 ${APPEND}
+          python -u python/jquants_fetch.py csv   --root "${ROOT}" \
             --out "${ROOT}/processed/panel_sector17.csv"
 
           # 業種別 売買シェアの遷移（web/share.html が読む JSON）。
           # 銘柄ごとの平常時を暦1年で取るので、1年ぶんの株価を読み直す。
           # daily でも差分にはできない ── 平常時そのものが毎日動くため。
-          python python/jquants_fetch.py share-json --root "${ROOT}" \
+          python -u python/jquants_fetch.py share-json --root "${ROOT}" \
             --out "${ROOT}/processed/share_sector17.json" --months 4
 
       - name: playbench へ配る
@@ -400,7 +405,7 @@ jobs:
           # 設計どおり。だからステップは落とさない。ただし「なぜ閉じたか」は
           # 必ず要約に出す。取得口が無いのか、売り越しなのか、公表が3週に
           # 足りないのかは、運用上まったく別の話である。
-          python python/demand_flow.py screen \
+          python -u python/demand_flow.py screen \
             --root "${ROOT}" --out "${OUT}" --out-all "${ALL}" \
             | tee /tmp/screen.log
 

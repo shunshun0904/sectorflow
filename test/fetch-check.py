@@ -750,6 +750,18 @@ try:
         ok(f"{m} は取得したらすぐ push する", "push_now" in blk,
            "落ちたときに取得ぶんが捨てられる")
 
+    # python は -u で呼ぶ。Actions のランナーは TTY ではないので、
+    # 既定だと stdout がブロックバッファされ、走っている間ずっと何も
+    # 出ない。進捗が見えないと「ハングしている」と読み違える。
+    pys = [l.strip() for st in steps
+           for l in (st.get("run") or "").splitlines()
+           if "python" in l and "jquants_fetch.py" in l or
+              ("python" in l and "demand_flow.py" in l)]
+    unbuffered = [l for l in pys if l.startswith("python -u")]
+    ok("python は -u（バッファ無し）で呼ぶ",
+       len(pys) > 0 and len(unbuffered) == len(pys),
+       [l for l in pys if l not in unbuffered])
+
     # MODE を使うステップは env で受け取っていること。
     # 以前は job レベルの env に置いていたが、cron から来たモードを
     # 反映できないので step の env に移した。取りこぼすと空文字になり、
@@ -835,6 +847,85 @@ try:
        set(J.YEAR_FILE_KEYS) >= {"short_ratio", "margin_weekly"},
        sorted(J.YEAR_FILE_KEYS))
 finally:
+    shutil.rmtree(root, ignore_errors=True)
+
+# ═══════════════════════════════════════════════════════════════════════
+head("11. from/to が契約範囲外のときの詰め直しと、日付ループの可否")
+
+# run #15 の失敗。--from 2016-01-01 は10年ローリングの窓の外（境界は
+# 2016-08 頃）なので必ず 400 になる。それを「駄目だったら日付ループ」で
+# 済ませていたため、date パラメータを持たない投資部門別情報に対して
+# 約2,600営業日ぶん叩き続け、25分経っても終わらなかった。
+
+_orig_request = J._request
+root = Path(tempfile.mkdtemp(prefix="jq-cov-"))
+try:
+    calls = []
+
+    BODY = ('Your subscription covers the following dates: '
+            '2016-08-27 ~ .')
+
+    def fake(path, params=None, raise_on_error=True):
+        calls.append(dict(params or {}))
+        frm = (params or {}).get("from", "")
+        if frm and frm < "2016-08-27":
+            raise J.OutOfCoverage(BODY, start="2016-08-27", end=None)
+        return {"data": [{
+            "PubDate": "2026-08-20", "StDate": "2026-08-10",
+            "EnDate": "2026-08-14", "Section": "TSEPrime",
+            "FrgnBal": 1.0, "IndBal": -1.0, "TrstBnkBal": 1.0}]}
+
+    J._request = fake
+    J.fetch_simple_range("investor_type", root, "2016-01-01", "2026-08-27",
+                         sleep=0, verbose=False)
+    froms = [c.get("from") for c in calls]
+    ok("契約範囲外なら境界まで詰めて1回だけやり直す",
+       froms == ["2016-01-01", "2016-08-27"], froms)
+    ok("日付ループに落ちていない（呼び出しは2回だけ）", len(calls) == 2,
+       f"{len(calls)} 回")
+
+    got = pd.read_parquet(J._year_file(J.storage_paths(root)["raw_investor"], 2026))
+    ok("取れたものが year=2026 に入る", len(got) == 1, f"{len(got)} 行")
+    ok("年に切る列は EnDate（Date は無い）", "EnDate" in got.columns,
+       list(got.columns))
+
+    # from/to がどうやっても通らないときは、日付ループに落とさず止める
+    calls.clear()
+
+    def always_fail(path, params=None, raise_on_error=True):
+        calls.append(dict(params or {}))
+        raise RuntimeError("400 なにか")
+
+    J._request = always_fail
+    try:
+        J.fetch_simple_range("investor_type", root, "2020-01-01", "2020-12-31",
+                             sleep=0, verbose=False)
+        ok("from/to が通らなければ止まる", False, "日付ループに落ちた")
+    except RuntimeError as exc:
+        ok("from/to が通らなければ止まる", "日付ループに落とせません" in str(exc))
+        ok("営業日ぶん叩いていない", len(calls) <= 2, f"{len(calls)} 回")
+
+    ok("日付ループの可否を表で持っている",
+       J.ALLOW_DAILY_LOOP.get("investor_type") is False
+       and J.ALLOW_DAILY_LOOP.get("margin_weekly") is True,
+       J.ALLOW_DAILY_LOOP)
+
+    # 1行も取れないのに正常終了しない
+    calls.clear()
+
+    def empty(path, params=None, raise_on_error=True):
+        calls.append(1)
+        return {"data": []}
+
+    J._request = empty
+    try:
+        J.fetch_simple_range("margin_weekly", root, "2020-01-01", "2020-01-10",
+                             sleep=0, verbose=False)
+        ok("1行も取れなければ例外にする", False, "黙って正常終了した")
+    except RuntimeError as exc:
+        ok("1行も取れなければ例外にする", "1行も取れませんでした" in str(exc))
+finally:
+    J._request = _orig_request
     shutil.rmtree(root, ignore_errors=True)
 
 # ═══════════════════════════════════════════════════════════════════════

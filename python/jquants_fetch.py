@@ -704,6 +704,20 @@ YEAR_FILE_KEYS = {
     "investor_type": ("Section", "StDate", "EnDate", "PubDate"),
 }
 
+# from/to が通らなかったときに日付ループへ落としてよいか。
+#
+# investor_type は from/to（公表日の範囲）しか受け付けない ── 公式仕様に
+# date パラメータは無い。ここを日付ループに落とすと、10年ぶん約2,600営業日を
+# 意味の無いパラメータで叩き続ける。実際にそれをやって、25分経っても
+# 終わらなかった（run #15、中断）。
+#
+# short_ratio と margin_weekly は日付指定が通ることを実測済みなので残す。
+ALLOW_DAILY_LOOP = {
+    "short_ratio": True,
+    "margin_weekly": True,
+    "investor_type": False,
+}
+
 # 年ファイルに切るとき、どの列で年を見るか。
 # investor_type は Date 列を持たない（PubDate / StDate / EnDate）。
 # COLUMNS["date"] 決め打ちだと KeyError で落ちる。
@@ -938,12 +952,25 @@ def fetch_simple_range(
     key = RAW_DIR_KEYS[dataset]
     outdir = paths[key]
 
-    for params in ({"from": start, "to": end}, {"date": None}):
-        if params.get("date", "x") is None:
-            break
+    # from/to を試す。契約範囲外だと 400 が返るが、本文が境界を教えて
+    # くれるので、そこまで詰めて1回だけやり直す。
+    #
+    # ここを「駄目だったら日付ループ」で済ませていたのが run #15 の失敗。
+    # --from 2016-01-01 は10年ローリングの窓の外（境界は 2016-08 頃）なので
+    # 必ず 400 になり、そのまま日付ループへ落ちていた。
+    attempts = [{"from": start, "to": end}]
+    for params in attempts:
         try:
             df = fetch_paginated(dataset, params)
-        except (OutOfCoverage, RuntimeError) as exc:
+        except OutOfCoverage as exc:
+            if exc.start and exc.start > params["from"] and len(attempts) < 2:
+                if verbose:
+                    print(f"  契約範囲は {exc.start} から。開始日を詰めて再試行します")
+                attempts.append({**params, "from": exc.start})
+            elif verbose:
+                print(f"  {params} は通らず: {exc}")
+            continue
+        except RuntimeError as exc:
             if verbose:
                 print(f"  {params} は通らず: {exc}")
             continue
@@ -960,6 +987,14 @@ def fetch_simple_range(
             return
 
     # 日付ループに落とす
+    if not ALLOW_DAILY_LOOP.get(dataset, True):
+        raise RuntimeError(
+            f"{dataset}: from/to が通りませんでした。"
+            f" このデータセットは日付ループに落とせません"
+            f"（公式仕様に date パラメータが無く、営業日ぶん叩いても無駄になる）。"
+            f" エンドポイント {ENDPOINTS[dataset]} とパラメータの綴りを"
+            f" probe --dataset {dataset} で確かめてください。"
+        )
     if verbose:
         print(f"  {dataset}: 期間指定が通らないので日付ループにします")
     frames = []
