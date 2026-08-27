@@ -151,3 +151,4 @@
 {"ts": "2026-08-27T20:53:53", "dataset": "investor_type", "year": 2025, "rows": 208, "path": "data/jquants/raw/investor_type/year=2025/2025.parquet"}
 {"ts": "2026-08-27T20:53:53", "dataset": "investor_type", "year": 2026, "rows": 132, "path": "data/jquants/raw/investor_type/year=2026/2026.parquet"}
 {"ts": "2026-08-27T20:54:01", "dataset": "sector_turnover", "as_of": true, "append": false, "new_days": 2438, "shape": [2438, 17], "path": "data/jquants/interim/sector_turnover_sector17.parquet"}
+{"ts": "2026-08-27T22:41:47", "dataset": "master", "rows": 497031, "path": "data/jquants/raw/master/master_changelog.parquet"}
