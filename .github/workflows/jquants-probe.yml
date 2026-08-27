@@ -28,6 +28,18 @@ on:
         required: false
         default: false
         type: boolean
+      dataset:
+        description: 'これだけ試す。空なら全部（ゲート1の判定は全部でないとできない）'
+        required: false
+        default: ''
+        type: choice
+        options:
+          - ''
+          - investor_type
+          - daily_quotes
+          - master
+          - short_ratio
+          - margin_weekly
 
 permissions:
   contents: write   # 実測スキーマを残すため
@@ -63,6 +75,7 @@ jobs:
           JQUANTS_API: ${{ secrets.JQUANTS_API }}
           SAMPLE_DATE: ${{ inputs.date }}
           SHOW_SAMPLES: ${{ inputs.show_samples }}
+          DATASET: ${{ inputs.dataset }}
         run: |
           if [ -z "${JQUANTS_API_KEY}" ] && [ -z "${JQUANTS_API}" ]; then
             echo "::error::API キーのシークレットがありません。"
@@ -71,7 +84,16 @@ jobs:
             exit 1
           fi
 
-          args="--write-config"
+          # --dataset で一部だけ試したときは config を書き換えない。
+          # write_config は通ったものだけを書くので壊れはしないが、
+          # 「実測スキーマ」が一部だけ新しい状態になるのは分かりにくい。
+          args=""
+          if [ -n "${DATASET}" ]; then
+            args="--dataset ${DATASET}"
+            echo "::notice::${DATASET} だけを試します。ゲート1の判定には全部が要ります。"
+          else
+            args="--write-config"
+          fi
           [ -n "${SAMPLE_DATE}" ] && args="${args} --date ${SAMPLE_DATE}"
           [ "${SHOW_SAMPLES}" = "true" ] && args="${args} --show-samples"
 
@@ -87,6 +109,12 @@ jobs:
       - name: 実測スキーマを残す
         run: |
           set -euo pipefail
+          # --dataset で一部だけ試したときは --write-config を付けないので、
+          # このファイルは作られない。cp が落ちてジョブが赤くなるのを防ぐ。
+          if [ ! -f python/jquants_schema.json ]; then
+            echo "::notice::スキーマは書き出していません（一部だけの probe）。"
+            exit 0
+          fi
           mkdir -p data/jquants/meta
           cp python/jquants_schema.json data/jquants/meta/jquants_schema.json
           git add -f data/jquants/meta/jquants_schema.json

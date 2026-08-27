@@ -594,7 +594,10 @@ class RegimeConfig:
     trend_bottom_pct / trend_top_pct
         §4 の「ボトム20%以下」。上側は対称に 80%。
     trend_min_periods
-        観測が少ないうちに 'DECREASING' を出さないための下限。
+        判定に要る観測数。None なら trend_lookback と同じ（＝52週揃うまで
+        'UNKNOWN'）。§4 は「過去1年間のボトム20%」なので、1年ぶん無いなら
+        それは別のものを測っている。明示的に下げれば短い窓でも判定するが、
+        そのとき出る 'DECREASING' は「過去1年の下位20%」ではない。
     """
 
     lower_band: float = 0.01
@@ -602,7 +605,11 @@ class RegimeConfig:
     trend_lookback: int = 52
     trend_bottom_pct: float = 0.20
     trend_top_pct: float = 0.80
-    trend_min_periods: int = 20
+    trend_min_periods: int | None = None
+
+    def periods(self) -> int:
+        return self.trend_lookback if self.trend_min_periods is None \
+            else self.trend_min_periods
 
 
 class VolumeProfileDiagnoser:
@@ -777,10 +784,16 @@ class VolumeProfileDiagnoser:
         ★ 名前は trend（傾き）だが、§4 が定義しているのは水準の分位で
         あって傾きではない。直近が1年の下位20%にあれば、先週より
         増えていても 'DECREASING' になる。§4 の字面に合わせてある。
+
+        観測が trend_min_periods（既定では trend_lookback と同じ＝52週）に
+        足りなければ 'UNKNOWN' を返す。ここを緩めると、30週しか無い銘柄で
+        「30週の下位20%」を「過去1年の下位20%」と呼ぶことになる。
+        例外は出ず、上場したての銘柄が軒並み「需給が軽い」と出る。
+        短い窓で判定したいときは trend_min_periods を明示的に下げること。
         """
         cfg = self.config
         s = pd.Series(margin_buy_balance).dropna().astype(float)
-        if len(s) < cfg.trend_min_periods:
+        if len(s) < cfg.periods():
             return TREND_UNKNOWN
 
         window = s.iloc[-cfg.trend_lookback:]
@@ -1092,6 +1105,18 @@ class DemandFlowPipeline:
 
         px = prices[prices[COL_CODE].astype(str).isin(sector_of)]
         mg = margins[margins[COL_CODE].astype(str).isin(sector_of)]
+
+        # 信用残を判断日で切る。株価は screen() が when で切るが、こちらを
+        # 切らないと判断日より後の残高で「過去1年の下位20%」を判定する。
+        # 公表ラグも掛ける ── calculate_margin_pressure と同じ基準にしないと、
+        # 同じ日の同じ銘柄で Layer 1 と Layer 3 が別の残高を見ることになる。
+        #
+        # 実運用（判断日＝今日）では未来のデータが無いので効かないが、
+        # バックテストではこれが無いと成績が実態より良く出る。例外は出ない。
+        lag = pd.Timedelta(days=self.analyzer.pressure_config.publication_lag_days)
+        mg = mg.copy()
+        mg[COL_DATE] = _to_ns(mg[COL_DATE])
+        mg = mg[mg[COL_DATE] + lag <= when]
 
         by_code = {c: g for c, g in px.groupby(px[COL_CODE].astype(str))}
         balances = {

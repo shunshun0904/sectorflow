@@ -623,6 +623,58 @@ with tempfile.TemporaryDirectory() as td:
        f"BREADTH_BASE_WIN = {J.BREADTH_BASE_WIN!r}")
 
 # ═══════════════════════════════════════════════════════════════════════
+head("8. probe の対象と、揃ったかの判定が同じ表を見ている")
+
+# 以前ここが2箇所に分かれていた。probe する対象はタプル直書き、
+# 揃ったかの判定は ENDPOINT_CANDIDATES。候補にだけ足したデータセットは
+# probe されないのに missing には残り続け、他が全部通っても
+# 「⚠ ゲート1は未通過」と出ていた。警告が常に出ると誰も読まなくなる。
+
+_orig_request = J._request
+try:
+    def fake_ok(path, params=None, raise_on_error=True):
+        return {"data": [{"Date": "2026-08-21", "Code": "10000", "Va": 1.0}]}
+
+    J._request = fake_ok
+
+    import contextlib
+    import io
+
+    def run_probe(**kw):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            found = J.probe_schema("2026-08-21", **kw)
+        return found, buf.getvalue()
+
+    found, out = run_probe()
+    ok("候補のあるデータセットを全部 probe する",
+       set(found) == set(J.ENDPOINT_CANDIDATES),
+       f"probe した: {sorted(found)} / 候補: {sorted(J.ENDPOINT_CANDIDATES)}")
+    ok("全部通ったのに未通過とは言わない", "ゲート1は未通過" not in out)
+
+    found1, out1 = run_probe(datasets=["investor_type"])
+    ok("--dataset で1つだけ試せる", set(found1) == {"investor_type"},
+       f"{sorted(found1)}")
+    ok("一部だけのときは、残りを未通過と数えない",
+       "ゲート1は未通過" not in out1)
+    ok("一部だけのときは、ゲート1を通ったとも言わない",
+       "✅ ゲート1" not in out1)
+
+    try:
+        run_probe(datasets=["nonexistent"])
+        ok("知らないデータセットは弾く", False, "素通りした")
+    except KeyError as exc:
+        ok("知らないデータセットは弾く", "nonexistent" in str(exc))
+finally:
+    J._request = _orig_request
+
+# 表そのものの食い違い。ENDPOINTS に居るのに候補が無いと、
+# probe が回さないまま「実測済み」の顔をする。
+ok("ENDPOINTS は全部 ENDPOINT_CANDIDATES に載っている",
+   set(J.ENDPOINTS) <= set(J.ENDPOINT_CANDIDATES),
+   f"候補に無い: {sorted(set(J.ENDPOINTS) - set(J.ENDPOINT_CANDIDATES))}")
+
+# ═══════════════════════════════════════════════════════════════════════
 print("\n" + "═" * 62)
 if BAD:
     print(f"❌ {BAD} 件が通らなかった")

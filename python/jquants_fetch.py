@@ -56,6 +56,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import pandas as pd
@@ -375,7 +376,8 @@ def fetch_paginated(dataset: str, params: dict) -> pd.DataFrame:
 
 def probe_schema(sample_date: str | None = None,
                  write_config: bool = False,
-                 show_samples: bool = False) -> dict:
+                 show_samples: bool = False,
+                 datasets: Sequence[str] | None = None) -> dict:
     """候補パスを順に叩いて、通ったものとカラム名を報告する。
 
     **他のどの関数よりも先にこれを実行すること。**
@@ -388,6 +390,15 @@ def probe_schema(sample_date: str | None = None,
     それは実データそのものなので、CI のログに出すと公開リポジトリでは
     そのまま配布になる（仕様書 §10 の第三者提供の可否は未確認）。
     手元で目視するときだけ --show-samples を付けること。
+
+    datasets を渡すとそれだけを試す。1つのエンドポイントの綴りを
+    詰めるときに、通っているものまで叩き直さずに済む。
+
+    ★ 回す対象は ENDPOINT_CANDIDATES のキーそのものにしてある。
+    以前ここに別のタプルを直書きしていたせいで、最後の missing 判定
+    （ENDPOINT_CANDIDATES 側を見ている）と食い違い、候補に足したのに
+    probe されないデータセットが常に missing に残って、他が全部通っても
+    「⚠ ゲート1は未通過」と出ていた。表は1つにする。
     """
     if sample_date is None:
         # 直近の平日。祝日なら空が返るので、数日ぶん試す
@@ -405,21 +416,45 @@ def probe_schema(sample_date: str | None = None,
             fridays.append(d.isoformat())
         d -= timedelta(days=1)
 
+    # 投資部門別は週次で、公表は木曜。単日の date では 0 行が返るだけの
+    # 可能性が高いので、期間を先に試す。8週あれば公表ラグと祝日週を
+    # 跨いでも1本は入る。
+    eight_weeks_ago = (d0 - timedelta(days=56)).isoformat()
+
     PARAM_CANDIDATES = {
         "margin_weekly": [{"date": f} for f in fridays] + [{"date": sample_date}, {}],
+        "investor_type": [
+            {"from": eight_weeks_ago, "to": sample_date},
+            {"from_date": eight_weeks_ago, "to_date": sample_date},
+            *({"date": f} for f in fridays),
+            {},
+        ],
     }
     DEFAULT_PARAMS = [{"date": sample_date}, {}]
 
+    targets = list(datasets) if datasets else list(ENDPOINT_CANDIDATES)
+    unknown = [d for d in targets if d not in ENDPOINT_CANDIDATES]
+    if unknown:
+        raise KeyError(
+            f"知らないデータセットです: {unknown}。"
+            f" 候補があるのは {list(ENDPOINT_CANDIDATES)}。"
+        )
+
     print(f"サンプル日: {sample_date}")
     print(f"BASE_URL  : {BASE_URL}")
+    if len(targets) != len(ENDPOINT_CANDIDATES):
+        print(f"対象      : {targets}（一部だけ）")
     print()
 
     found: dict[str, dict] = {}
 
-    for dataset in ("daily_quotes", "master", "short_ratio", "margin_weekly"):
+    for dataset in targets:
         print("=" * 72)
         print(f"[{dataset}]")
-        cands = ENDPOINT_CANDIDATES.get(dataset, [ENDPOINTS[dataset]])
+        # targets は ENDPOINT_CANDIDATES のキーから作っているので直接引く。
+        # .get(dataset, [ENDPOINTS[dataset]]) と書くと、既定値が先に
+        # 評価されて ENDPOINTS に無いデータセットで KeyError になる。
+        cands = ENDPOINT_CANDIDATES[dataset]
         plist = PARAM_CANDIDATES.get(dataset, DEFAULT_PARAMS)
         best = None          # 行が取れたもの。無ければ 200 が返った最初のもの
 
@@ -540,12 +575,19 @@ def probe_schema(sample_date: str | None = None,
         print("  キーが出てきたら止まるようにしてあるので、黙って欠けることは")
         print("  ありませんが、10年分を回す前に一度は確認しておくこと。")
 
-    missing = [d for d in ENDPOINT_CANDIDATES if d not in found]
+    # 判定する対象は、回した対象と同じにする。ここを ENDPOINT_CANDIDATES
+    # 固定にすると、--dataset で一部だけ試したときに残りが全部
+    # 「通らなかった」ことになる。
+    missing = [d for d in targets if d not in found]
     if missing:
         print(f"\n⚠ ゲート1は未通過です。通らなかったもの: {missing}")
         print("  ここが合っていないまま先へ進むと、10年分の取得をやり直すことになります。")
-    else:
+    elif len(targets) == len(ENDPOINT_CANDIDATES):
         print("\n✅ ゲート1: 全エンドポイントが取得できました。")
+    else:
+        rest = [d for d in ENDPOINT_CANDIDATES if d not in targets]
+        print(f"\n✅ {targets} は取得できました。")
+        print(f"  ゲート1の判定には残り {rest} も要ります（--dataset を外して回すこと）。")
 
     return found
 
@@ -1561,6 +1603,10 @@ def main(argv=None) -> int:
                     help="通った組み合わせを jquants_schema.json に保存する")
     p0.add_argument("--show-samples", action="store_true",
                     help="カラムの中身を1件だけ表示する。実データなので CI では使わない")
+    p0.add_argument("--dataset", nargs="*", default=None,
+                    choices=list(ENDPOINT_CANDIDATES),
+                    help="これだけを試す。1つの綴りを詰めるとき用。"
+                         "省略すると全部（ゲート1の判定は全部でないとできない）")
 
     p1 = sub.add_parser("month", help="フェーズ2: 1か月だけ試走")
     p1.add_argument("--root", required=True)
@@ -1620,7 +1666,7 @@ def main(argv=None) -> int:
 
     if a.cmd == "probe":
         probe_schema(a.date, write_config=a.write_config,
-                     show_samples=a.show_samples)
+                     show_samples=a.show_samples, datasets=a.dataset)
         return 0
 
     if a.cmd == "month":

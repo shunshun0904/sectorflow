@@ -1023,16 +1023,22 @@ class ThreeLayerFunnel(unittest.TestCase):
         self.prices = pd.concat([stock("10000", 2150.0), stock("20000", 2150.0)],
                                 ignore_index=True)
 
-        weeks = pd.bdate_range("2025-09-05", periods=52, freq="W-FRI")
-        # どちらも「1年で買い残が半減」＝ 診断B の条件は満たす。
+        # 判断日（＝株価の最終日）の時点で、公表済みの残高が52週ぶん
+        # 揃っている必要がある。run() は公表ラグ（5日）を掛けてから切るので、
+        # 最終週を判断日ギリギリに置くと52週に届かず UNKNOWN になる。
+        # 余裕を持って60週ぶん、判断日の2週前で終わるように作る。
+        n_weeks = 60
+        weeks = pd.date_range(end=dates[-1] - pd.Timedelta(days=14),
+                              periods=n_weeks, freq="W-FRI")
+        # どちらも「買い残が半減」＝ 診断B の条件は満たす。
         # 水準だけ 20000 を10倍にして、業種のストレスに差を付ける。
         # 同点にすると、業種コードの文字列順で割れる（"15" < "9"）。
         self.margins = pd.concat([
             pd.DataFrame({
                 D.COL_CODE: code,
                 D.COL_DATE: weeks,
-                D.COL_MARGIN_BUY: list(np.linspace(2000.0, 1000.0, 52) * scale),
-                D.COL_MARGIN_SELL: [0.0] * 52,
+                D.COL_MARGIN_BUY: list(np.linspace(2000.0, 1000.0, n_weeks) * scale),
+                D.COL_MARGIN_SELL: [0.0] * n_weeks,
             }) for code, scale in (("10000", 1.0), ("20000", 10.0))
         ], ignore_index=True)
 
@@ -1139,6 +1145,113 @@ class ThreeLayerFunnel(unittest.TestCase):
             self.prices, self.margins, self.info, self.flow,
             as_of=cut, bin_size=100.0)
         self.assertEqual(r.as_of, cut)
+
+
+# ---------------------------------------------------------------------------
+# 先読み ── 判断日より後の信用残を使っていないこと
+#
+# 株価側は screen() が when で切っていたが、信用残は素通りだった。
+# 実運用（判断日＝今日）では未来のデータが無いので効かないが、
+# バックテストでは成績が実態より良く出る。例外は出ない。
+# ---------------------------------------------------------------------------
+
+class MarginLookahead(unittest.TestCase):
+
+    def setUp(self):
+        n = 250
+        self.dates = pd.bdate_range("2025-09-01", periods=n)
+        self.prices = price_frame(
+            "10000", self.dates,
+            [2050.0] * (n - 1) + [2150.0], [100_000.0] * (n - 1) + [1.0])
+        self.info = pd.DataFrame({
+            D.COL_CODE: ["10000"], D.COL_SECTOR17: ["9"], D.COL_MKTCAP: [1_000.0]})
+
+        # 60週。前半は高水準、後半で急減する。
+        self.n_weeks = 60
+        self.weeks = pd.date_range(end=self.dates[-1], periods=self.n_weeks,
+                                   freq="W-FRI")
+        self.drop_at = 52          # ここから急減
+        buy = [2000.0] * self.drop_at + [100.0] * (self.n_weeks - self.drop_at)
+        self.margins = pd.DataFrame({
+            D.COL_CODE: "10000", D.COL_DATE: self.weeks,
+            D.COL_MARGIN_BUY: buy, D.COL_MARGIN_SELL: [0.0] * self.n_weeks,
+        })
+
+    def _trend_at(self, when):
+        pl = D.DemandFlowPipeline(analyzer=D.SectorMomentumAnalyzer(
+            sector_config=D.TopSectorConfig(top_n=1, foreign_gate=False)))
+        r = pl.run(self.prices, self.margins, self.info, None,
+                   as_of=when, bin_size=100.0)
+        return (r.buy + r.avoid + r.watch)[0].diagnosis.margin_trend
+
+    def test_future_drop_is_not_visible(self):
+        # 急減の直前を判断日にする。この時点で存在するのは 2000 だけ。
+        before = self.weeks[self.drop_at - 1]
+        self.assertNotEqual(self._trend_at(before), D.TREND_DECREASING)
+
+    def test_the_drop_is_visible_once_it_has_been_published(self):
+        # 急減が起きて公表もされた後なら DECREASING になる
+        after = self.weeks[-1] + pd.Timedelta(days=7)
+        self.assertEqual(self._trend_at(after), D.TREND_DECREASING)
+
+    def test_publication_lag_applies_to_the_trend_too(self):
+        # 最終週（金曜）の残高は5日後まで使えない。Layer 1 と同じ基準。
+        last = self.weeks[-1]
+        pl = D.DemandFlowPipeline(analyzer=D.SectorMomentumAnalyzer(
+            sector_config=D.TopSectorConfig(top_n=1, foreign_gate=False)))
+        r = pl.run(self.prices, self.margins, self.info, None,
+                   as_of=last + pd.Timedelta(days=4), bin_size=100.0)
+        used = pl.diagnoser.classify_margin_trend(
+            self.margins[self.margins[D.COL_DATE]
+                         <= last - pd.Timedelta(days=1)][D.COL_MARGIN_BUY])
+        got = (r.buy + r.avoid + r.watch)[0].diagnosis.margin_trend
+        self.assertEqual(got, used)
+
+
+# ---------------------------------------------------------------------------
+# 「過去1年」に足りない窓で判定していないこと
+#
+# s.iloc[-52:] は30週しか無ければ30週を返す。それを「過去1年の下位20%」と
+# 呼ぶと、上場したての銘柄が軒並み「需給が軽い」と出る。例外は出ない。
+# ---------------------------------------------------------------------------
+
+class TrendWindowShortfall(unittest.TestCase):
+
+    def setUp(self):
+        self.d = D.VolumeProfileDiagnoser()
+
+    def _falling(self, n):
+        return pd.Series(list(np.linspace(2000.0, 1000.0, n)))
+
+    def test_a_short_history_is_unknown_not_decreasing(self):
+        for n in (21, 30, 51):
+            with self.subTest(weeks=n):
+                self.assertEqual(
+                    self.d.classify_margin_trend(self._falling(n)),
+                    D.TREND_UNKNOWN,
+                )
+
+    def test_a_full_year_is_classified(self):
+        self.assertEqual(
+            self.d.classify_margin_trend(self._falling(52)),
+            D.TREND_DECREASING,
+        )
+
+    def test_a_short_window_can_be_asked_for_explicitly(self):
+        d = D.VolumeProfileDiagnoser(D.RegimeConfig(trend_min_periods=20))
+        self.assertEqual(
+            d.classify_margin_trend(self._falling(30)),
+            D.TREND_DECREASING,
+        )
+
+    def test_short_history_cannot_produce_a_buy_signal(self):
+        pipeline = D.DemandFlowPipeline(self.d)
+        result = pipeline.screen(
+            targets={"99990": poc_2000_2100(2150.0)},
+            margin_balances={"99990": self._falling(30)},
+            bin_size=100.0,
+        )
+        self.assertEqual(result.buy_codes, [])
 
 
 # ---------------------------------------------------------------------------
