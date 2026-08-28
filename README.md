@@ -579,15 +579,27 @@ python python/demand_flow_backtest.py --root data/jquants --years 2016 2026 --no
 
 ### 画面で見る
 
-`web/demand.html`。**この頁はデータを持たない** ── 診断には銘柄コードが
-入るので、public な置き場に同梱すると銘柄別データの再配布になる。
-閲覧者が手元の JSON を読み込む作りで、選んだファイルはブラウザから外に出ない。
+`web/demand.html`。
 
 ```bash
 python python/demand_flow.py screen --root data/jquants \
-  --out-json data/jquants/processed/demand_flow.json
-npm run serve       # web/ を配って、demand.html を開いて JSON を選ぶ
+  --out-json web/data/demand_flow.json
+npm run serve       # localhost:8080/demand.html を開くだけ
 ```
+
+同じ場所に `data/demand_flow.json` があれば**自動で読む**。無ければ
+ファイル選択に落ちる。
+
+★ **この JSON を公開の置き場に置いてはいけない。** 390銘柄ぶんの
+銘柄コードと終値（J-Quants の生の値）が入る。`share_sector17.json` を
+public に置けているのは、あれに銘柄コードも金額も入っていないから。
+
+静的な頁が fetch する URL は、頁を見られる人には必ず読める ── 鍵を頁に
+埋めても鍵にならないので、S3 に移しても同じである。置いてよいのは
+ローカルか、**閲覧そのものに認証が掛かった配備先**だけ。
+
+`web/data/` は `.gitignore` に入れてある。playbench（public）に置かれて
+いないことは `npm run test:demand-public` が見る。
 
 3レイヤーの絞り込みがそのまま出る。
 

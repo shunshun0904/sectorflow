@@ -120,14 +120,19 @@ const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
   const foreign = [];
   const isLocal = (u) => u.indexOf('http://127.0.0.1:') === 0;
   page.on('requestfailed', r => { if (!isLocal(r.url())) foreign.push(r.url()); });
-  page.on('response', r => { if (r.status() === 404 && isLocal(r.url())) notFound.push(r.url()); });
+  /* data/demand_flow.json の 404 は設計どおりの落ち方（データを置かない
+     配備では「無い」のが正しい）。それ以外の 404 は不具合として拾う。 */
+  const expected404 = (u) => /\/data\/demand_flow[^/]*\.json$/.test(u);
+  page.on('response', r => {
+    if (r.status() === 404 && isLocal(r.url()) && !expected404(r.url())) notFound.push(r.url());
+  });
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
   page.on('console', m => {
     if (m.type() !== 'error') return;
     const t = m.text();
     /* 「読めなかった」系は、外部ホストのぶんだけ見逃す。
        この頁のファイルが読めなければ notFound / 下の判定で落ちる。 */
-    if (/Failed to load resource/.test(t) && foreign.length > 0 && notFound.length === 0) return;
+    if (/Failed to load resource/.test(t) && notFound.length === 0) return;
     errors.push('console: ' + t);
   });
 
@@ -135,22 +140,57 @@ const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
                   { waitUntil: 'networkidle' });
 
   /* ══════════════════════════════════════════════════════════════════ */
-  head('1. データを持っていないこと');
+  head('1. 配備先に置いてよいものだけが置いてあるか');
 
-  /* 頁そのものが銘柄コードを抱えていないか。うっかり同梱しても画面は
+  /* 守りたいのは「コードに fetch が無いこと」ではなく、
+     **配備先に診断データが置かれていないこと**。
+
+     頁は data/demand_flow.json があれば自動で読む。ローカルや認証の
+     掛かった配備先ではそれが要るが、public な配備先に置くと、頁を
+     見られる人は誰でも 390銘柄ぶんの銘柄コードと終値を取得できる。
+     静的な頁が fetch する URL は必ずそうなる ── 鍵を頁に埋めても
+     鍵にならないので、置かないことでしか守れない。
+
+     既定は置いてあるかどうかで判断する（手元で JSON を作ると npm test が
+     赤くなる、では続かない）。**公開の配備に対しては PB_NO_DATA=1 を渡し、
+     置かれていないことを明示的に要求する。** playbench 側はこちらで見る。 */
+  const dataFiles = fs.existsSync(path.join(ROOT, 'data'))
+    ? fs.readdirSync(path.join(ROOT, 'data')).filter(f => /^demand_flow.*\.json$/.test(f))
+    : [];
+  const mustBeEmpty = process.env.PB_NO_DATA === '1';
+  const dataOk = !mustBeEmpty && dataFiles.length > 0;
+  if (mustBeEmpty) {
+    ok('公開の配備に診断データが置かれていない', dataFiles.length === 0,
+       dataFiles.join(' / ') + ' ── 置くと銘柄コードと終値が誰でも取れる');
+  } else if (dataOk) {
+    ok('診断データが置いてある（この配備は認証の内側）', dataFiles.length > 0,
+       dataFiles.join(' / ') || ('無し ── ' + ROOT + '/data/ を見た'));
+  } else {
+    ok('診断データは置かれていない（読み込み式で動く配備）', dataFiles.length === 0);
+  }
+
+  /* 頁そのものが銘柄コードを抱えていないか。うっかり書き込んでも画面は
      正常に見えるので、ここで見ないと気づけない。 */
   const html = fs.readFileSync(PAGE, 'utf8');
-  const appPath = path.join(ROOT, 'demand-app.js');
-  const app = fs.existsSync(appPath) ? fs.readFileSync(appPath, 'utf8') : '';
-  ok('頁に fetch での自動読み込みが無い',
-     !/fetch\s*\(/.test(app),
-     '同梱データを取りに行く道があると、public に置いた瞬間に配布になる');
   ok('頁に4桁以上の銘柄コードらしき塊が無い',
      !/["'](\d{4,5})0?["']\s*:/.test(html),
      'データが埋め込まれていないか');
 
-  const before = await text(page, '#dm-l3');
-  ok('読み込む前は空の案内が出る', /読み込むと/.test(before), JSON.stringify(before.slice(0, 40)));
+  await page.waitForTimeout(500);
+  if (dataOk) {
+    /* 置いてあるなら、何も操作せずに描けていること（アップロード不要） */
+    const st0 = await text(page, '#dm-state');
+    ok('置いてあるデータを自動で読む', /判断日/.test(st0), st0);
+    ok('操作なしで表が出る', (await page.$$('#dm-l3 tbody tr')).length > 0);
+  } else {
+    /* 無い配備では、自動読み込みが 404 になっても壊れず、
+       ファイル選択に落ちること。public 側はこれが正常な状態 */
+    const before = await text(page, '#dm-l3');
+    ok('読み込む前は空の案内が出る', /読み込むと/.test(before),
+       JSON.stringify(before.slice(0, 40)));
+    const st0 = await text(page, '#dm-state');
+    ok('データが無くても壊れず、ファイル選択に落ちる', /未読込/.test(st0), st0);
+  }
 
   /* ══════════════════════════════════════════════════════════════════ */
   head('2. 壊れた JSON は理由を言って止まる');

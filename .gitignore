@@ -18,3 +18,4 @@ __pycache__/
 *.csv
 !data/**/*.parquet
 !data/**/*.csv
+web/data/
