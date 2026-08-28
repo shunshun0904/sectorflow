@@ -113,9 +113,23 @@ const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
   const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
   const errors = [];
   const notFound = [];
-  page.on('response', r => { if (r.status() === 404) notFound.push(r.url()); });
+  /* playbench 版は計測タグ（外部ホスト）を読む。この環境は外へ出られない
+     ので必ず失敗するが、それは頁の不具合ではない。
+     ただし**この頁自身のファイル**が読めないのは不具合なので、
+     ホストで分ける ── 外部だけを見逃し、127.0.0.1 のものは落とす。 */
+  const foreign = [];
+  const isLocal = (u) => u.indexOf('http://127.0.0.1:') === 0;
+  page.on('requestfailed', r => { if (!isLocal(r.url())) foreign.push(r.url()); });
+  page.on('response', r => { if (r.status() === 404 && isLocal(r.url())) notFound.push(r.url()); });
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
-  page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
+  page.on('console', m => {
+    if (m.type() !== 'error') return;
+    const t = m.text();
+    /* 「読めなかった」系は、外部ホストのぶんだけ見逃す。
+       この頁のファイルが読めなければ notFound / 下の判定で落ちる。 */
+    if (/Failed to load resource/.test(t) && foreign.length > 0 && notFound.length === 0) return;
+    errors.push('console: ' + t);
+  });
 
   await page.goto('http://127.0.0.1:' + port + '/' + path.basename(PAGE),
                   { waitUntil: 'networkidle' });
@@ -263,7 +277,10 @@ const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
 
   /* ══════════════════════════════════════════════════════════════════ */
   head('9. 例外');
-  ok('読めなかったリソースが無い', notFound.length === 0, notFound.join(' / '));
+  ok('この頁のファイルはすべて読めた', notFound.length === 0, notFound.join(' / '));
+  if (foreign.length) {
+    console.log('  （外部ホストへの ' + foreign.length + ' 件は、この環境が外へ出られないため。頁の不具合ではない）');
+  }
   ok('画面側の例外がゼロ', errors.length === 0, errors.join(' / '));
 
   console.log('\n' + '═'.repeat(60));

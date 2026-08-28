@@ -88,5 +88,10 @@ tr.is-pass td { background: var(--indigo-dim); }
 @media (max-width: 560px) {
   .band { flex-wrap: wrap; }
   .band .tag { flex-basis: 100%; }
+  /* site.css は .band__t を nowrap にしている。他の頁の見出しは短いので
+     問題にならないが、この頁は「Layer 2 ── 海外投資家の週次フロー」など
+     長い見出しがあり、390px で器を 19px 突き破る。
+     site.css を触ると全頁に効くので、この頁の中だけ折り返す。 */
+  .band__t { white-space: normal; }
   .dm-head { gap: var(--s3); }
 }
