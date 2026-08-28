@@ -722,7 +722,14 @@ try:
     ok("--years を渡していない（既定に任せる）", "--years" not in cmd,
        "渡すと1月に人が直す作業が復活する")
 
-    # 買い推奨は playbench に配らない。銘柄コードを持つため
+    # 画面（web/demand.html）が読む JSON も出す。CSV は診断結果しか
+    # 持たないので、Layer 1 の順位と Layer 2 の週次が落ちる
+    ok("画面用の JSON も出す", "--out-json" in cmd)
+    ok("JSON も ROOT/processed/ に書く",
+       "${ROOT}/processed/demand_flow.json" in cmd)
+
+    # 買い推奨も画面用 JSON も playbench に配らない。どちらも銘柄コードを持つ。
+    # 前方一致で見ているので demand_flow_buy.csv も demand_flow.json も掛かる
     dist = by_name.get("playbench へ配る", {}).get("run", "")
     ok("買い推奨を playbench に配っていない", "demand_flow" not in dist)
 

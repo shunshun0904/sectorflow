@@ -1,0 +1,276 @@
+/* ==========================================================================
+   需給フロー ── 画面の通し検査
+
+     node test/demand-check.js
+     PB_PAGE=/workspace/playbench/demand.html node test/demand-check.js
+
+   見るのは配線だけ。読み込む JSON は、この検査の中で組み立てた作り物で
+   ある（市場データではない）。仕様書 §0 は架空データでの「検証」を
+   禁じているが、ここで確かめるのは手法の妥当性ではなく DOM が組み上がるか
+   どうかである。
+
+   実データを通した確認は、demand_flow.py screen --out-json が書き出した
+   ものを手で読ませて行う。
+
+   ★ この頁がデータを同梱していないことも、ここで見る。診断には銘柄コードが
+     入るので、public な置き場に同梱すると銘柄別データの再配布になる。
+     同梱は「うっかり足す」形で入りうるし、入っても画面は正常に見える。
+   ========================================================================== */
+'use strict';
+const { chromium } = require('playwright');
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+
+const PAGE = process.env.PB_PAGE || path.join(__dirname, '..', 'web', 'demand.html');
+const ROOT = path.dirname(PAGE);
+const MIME = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json' };
+
+let bad = 0;
+const ok = (label, cond, detail) => {
+  console.log((cond ? '  ✅ ' : '  ❌ ') + label + (detail ? '   ' + detail : ''));
+  if (!cond) bad++;
+};
+const head = s => console.log('\n' + s + '\n' + '─'.repeat(s.length));
+
+function serve(root) {
+  return new Promise(resolve => {
+    const srv = http.createServer((req, res) => {
+      let p = decodeURIComponent(req.url.split('?')[0]);
+      if (p === '/') p = '/' + path.basename(PAGE);
+      /* ブラウザが必ず取りに来る。ここで 404 を返すと、その1件を
+         見逃すために resource エラー全体を無視することになり、
+         demand.css の取り違えのような本物の 404 まで隠れる。 */
+      if (p === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+      const file = path.join(root, p);
+      if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+        res.writeHead(404); res.end('not found'); return;
+      }
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+      res.end(fs.readFileSync(file));
+    });
+    srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port }));
+  });
+}
+
+/* 作り物。ゲートが開いた日を模す。 */
+function fixture(over) {
+  const sectors = ['9', '5', '2', '4', '7'];
+  const stress = [0.319, 0.377, 0.426, 0.435, 0.474];
+  const weeks = [];
+  for (let i = 0; i < 8; i++) {
+    const d = new Date(Date.UTC(2026, 3, 3 + i * 7));
+    const end = d.toISOString().slice(0, 10);
+    const pub = new Date(d.getTime() + 6 * 864e5).toISOString().slice(0, 10);
+    /* 末尾3週は買い越し。手前に売り越しを挟んで、連続が切れる形にする */
+    const net = (i >= 5) ? 1e6 * (i + 1) : (i === 4 ? -2e6 : 5e5);
+    weeks.push({ week_end: end, available_from: pub, net: net, buying: net > 0 });
+  }
+  const stock = (code, regime, price, lo, hi, trend) => ({
+    Code: code, Sector17Code: '9', SectorMarginStress: 0.319, Regime: regime,
+    Action: regime === 'REGIME_B' ? 'BUY_SIGNAL' : 'HOLD_OR_WATCH',
+    Label: regime, Reason: '検査用', CurrentPrice: price,
+    POCLow: lo, POCHigh: hi, POCMidPrice: (lo + hi) / 2,
+    DistanceFromPOC: (price - hi) / hi, MarginTrend: trend
+  });
+  const base = {
+    generated: '2026-08-28T00:00:00Z',
+    as_of: '2026-05-29',
+    gate_open: true,
+    foreign_streak: 3,
+    top_sectors: ['9', '5', '2'],
+    note: '',
+    flow_source: '検査用',
+    sector_stress: sectors.map((s, i) => ({
+      sector: s, stress: stress[i], rank: i + 1, passed: i < 3, date: '2026-05-29'
+    })),
+    flow_weeks: weeks,
+    counts: { buy: 2, avoid: 1, watch: 1 },
+    buy: [stock('68070', 'REGIME_B', 2527, 2400, 2500, 'DECREASING'),
+          stock('51870', 'REGIME_B', 1124, 1000, 1100, 'DECREASING')],
+    avoid: [stock('11110', 'REGIME_C', 900, 1000, 1100, 'INCREASING')],
+    watch: [stock('22220', 'REGIME_A', 1050, 1000, 1100, 'FLAT')],
+    config: { top_n: 3, weeks: 3 }
+  };
+  return Object.assign(base, over || {});
+}
+
+async function feed(page, obj) {
+  await page.setInputFiles('#dm-load input[type=file]', {
+    name: 'demand.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(obj), 'utf8')
+  });
+  await page.waitForTimeout(250);
+}
+
+const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
+
+(async () => {
+  const { srv, port } = await serve(ROOT);
+  const browser = await chromium.launch({
+    executablePath: process.env.PW_CHROMIUM || '/opt/pw-browsers/chromium'
+  });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
+  const errors = [];
+  const notFound = [];
+  page.on('response', r => { if (r.status() === 404) notFound.push(r.url()); });
+  page.on('pageerror', e => errors.push('pageerror: ' + e.message));
+  page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
+
+  await page.goto('http://127.0.0.1:' + port + '/' + path.basename(PAGE),
+                  { waitUntil: 'networkidle' });
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('1. データを持っていないこと');
+
+  /* 頁そのものが銘柄コードを抱えていないか。うっかり同梱しても画面は
+     正常に見えるので、ここで見ないと気づけない。 */
+  const html = fs.readFileSync(PAGE, 'utf8');
+  const appPath = path.join(ROOT, 'demand-app.js');
+  const app = fs.existsSync(appPath) ? fs.readFileSync(appPath, 'utf8') : '';
+  ok('頁に fetch での自動読み込みが無い',
+     !/fetch\s*\(/.test(app),
+     '同梱データを取りに行く道があると、public に置いた瞬間に配布になる');
+  ok('頁に4桁以上の銘柄コードらしき塊が無い',
+     !/["'](\d{4,5})0?["']\s*:/.test(html),
+     'データが埋め込まれていないか');
+
+  const before = await text(page, '#dm-l3');
+  ok('読み込む前は空の案内が出る', /読み込むと/.test(before), JSON.stringify(before.slice(0, 40)));
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('2. 壊れた JSON は理由を言って止まる');
+
+  await feed(page, { as_of: '2026-05-29' });   // buy/avoid/watch が無い
+  let state = await text(page, '#dm-state');
+  ok('配列が無ければ、どれが無いかを言う', /配列ではありません/.test(state), state);
+
+  await feed(page, { buy: [], avoid: [], watch: [], sector_stress: [], flow_weeks: [] });
+  state = await text(page, '#dm-state');
+  ok('as_of が無ければ、作り方を案内する', /as_of/.test(state) && /out-json/.test(state), state);
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('3. ゲートが開いた日');
+
+  await feed(page, fixture());
+  const headTxt = await text(page, '#dm-head');
+  ok('判断日が出る', /2026-05-29/.test(headTxt));
+  ok('ゲートが「開」と出る', /開/.test(headTxt) && !/ゲート\s*閉/.test(headTxt));
+  ok('連続買い越しの週数が出る', /3 週/.test(headTxt), headTxt.replace(/\n/g, ' ').slice(0, 90));
+  ok('絞り込みの3段が出る',
+     /Layer 1/.test(headTxt) && /Layer 2/.test(headTxt) && /Layer 3/.test(headTxt));
+
+  const l1 = await text(page, '#dm-l1');
+  ok('Layer 1 は落ちた業種も出す（5件）',
+     (await page.$$('#dm-l1 tbody tr')).length === 5,
+     '上位だけだと、足切りが僅差かどうか分からない');
+  ok('業種コードが表示名になる', /電機・精密/.test(l1) && /医薬品/.test(l1));
+  ok('通過した業種に印が付く',
+     (await page.$$('#dm-l1 tbody tr.is-pass')).length === 3);
+  ok('足切りの差を数字で言う', /差は 0\.009/.test(l1), l1.split('\n').pop());
+
+  const l2 = await text(page, '#dm-l2');
+  ok('Layer 2 は週次を並べる', (await page.$$('#dm-l2 tbody tr')).length === 8);
+  ok('集計週と公表日の両方を出す', /2026-04-03/.test(l2) && /2026-04-09/.test(l2));
+  ok('末尾から連続した買い越しだけを強調する',
+     (await page.$$('#dm-l2 tbody tr.dm-streak')).length === 3,
+     '手前の買い越しまで数えると、連続の意味が変わる');
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('4. Layer 3 の表とタブ');
+
+  ok('既定で買い推奨が出る', (await page.$$('#dm-l3 tbody tr')).length === 2);
+  ok('診断B の行に印が付く', (await page.$$('#dm-l3 tbody tr.dm-b')).length === 2);
+  ok('POC の図が銘柄ごとに出る', (await page.$$('#dm-l3 .dm-poc')).length === 2);
+
+  ok('タブが3つ（買い・様子見・厳禁）', (await page.$$('#dm-l3tabs button')).length === 3);
+  /* タブは押すたびに組み直されるので、押す前に取り直す。
+     古い handle を使い回すと DOM から外れていて落ちる。 */
+  const tab = async (i) => {
+    const t = await page.$$('#dm-l3tabs button');
+    await t[i].click();
+    await page.waitForTimeout(150);
+  };
+  await tab(2);
+  ok('厳禁に切り替わる', (await page.$$('#dm-l3 tbody tr.dm-c')).length === 1);
+  await tab(1);
+  ok('様子見に切り替わる', (await page.$$('#dm-l3 tbody tr')).length === 1);
+  await tab(0);
+  ok('買い推奨に戻る', (await page.$$('#dm-l3 tbody tr.dm-b')).length === 2);
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('5. ゲートが閉じた日');
+
+  /* いちばん普通に起きる状態。過去10年で3週連続の買い越しは19%しか
+     成立しないので、ほとんどの週はこちらになる。
+     ここが「壊れている」と読まれない形になっていること。 */
+  await feed(page, fixture({
+    gate_open: false, foreign_streak: 0, top_sectors: [],
+    note: 'Layer 2 のゲートが閉じています（海外投資家の連続買い越し 0 週 < 必要 3 週）。診断は行いません。',
+    sector_stress: fixture().sector_stress.map(s => Object.assign({}, s, { passed: false })),
+    counts: { buy: 0, avoid: 0, watch: 0 }, buy: [], avoid: [], watch: []
+  }));
+  const shut = await text(page, '#dm-head');
+  ok('ゲートが「閉」と出る', /閉/.test(shut));
+  ok('閉じた理由が出る', /連続買い越し 0 週/.test(shut), '売り越しなのか未取得なのかは別の話');
+  ok('Layer 1 を「上位0業種」と書かない',
+     !/上位0業種/.test(shut) && /順位づけ/.test(shut),
+     '止めたのは Layer 2。Layer 1 が失敗したように読ませない');
+  ok('Layer 1 の順位は閉じた日も出る',
+     (await page.$$('#dm-l1 tbody tr')).length === 5);
+  const shutL3 = await text(page, '#dm-l3');
+  ok('0件を「異常ではない」と言う', /異常ではありません/.test(shutL3), shutL3.slice(0, 60));
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('6. 儲けの道具ではない、と書いてあること');
+
+  const body = await page.evaluate(() => document.body.innerText);
+  ok('リターンの上乗せを主張していないと明記', /リターンの上乗せは主張できません/.test(body));
+  ok('下振れの数字を出している', /7\.98%/.test(body) && /14\.04%/.test(body));
+  ok('0件が設計どおりだと書いてある', /19%/.test(body));
+  ok('POC を支持線と呼んでいない', /POC は支持線ではありません/.test(body));
+  ok('投資助言ではないと書いてある', /投資助言ではありません/.test(body));
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('7. 狭い画面');
+
+  await feed(page, fixture());
+  for (const w of [1280, 900, 600, 390]) {
+    await page.setViewportSize({ width: w, height: 1000 });
+    await page.waitForTimeout(150);
+    const over = await page.evaluate(() =>
+      document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    ok(w + 'px で横に溢れない', over <= 1, 'はみ出し ' + over + 'px');
+  }
+  await page.setViewportSize({ width: 1280, height: 1000 });
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('8. 明暗どちらの地でも読めること');
+
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(t => {
+      if (t === 'light') document.documentElement.setAttribute('data-theme', 'light');
+      else document.documentElement.removeAttribute('data-theme');
+    }, theme);
+    await page.waitForTimeout(120);
+    const same = await page.evaluate(() => {
+      const b = getComputedStyle(document.body);
+      const cell = document.querySelector('#dm-l1 tbody td');
+      return cell ? (b.backgroundColor === getComputedStyle(cell).color) : false;
+    });
+    ok(theme + ' で文字と地が同色になっていない', !same);
+  }
+
+  /* ══════════════════════════════════════════════════════════════════ */
+  head('9. 例外');
+  ok('読めなかったリソースが無い', notFound.length === 0, notFound.join(' / '));
+  ok('画面側の例外がゼロ', errors.length === 0, errors.join(' / '));
+
+  console.log('\n' + '═'.repeat(60));
+  await browser.close();
+  srv.close();
+  if (bad) { console.log('❌ ' + bad + ' 件が通らなかった'); process.exit(1); }
+  console.log('✅ 画面の配線はすべて通った');
+  console.log('   通したのは作り物であって市場データではない。');
+  console.log('   実データでの確認は --out-json の出力を手で読ませて行う。');
+})();

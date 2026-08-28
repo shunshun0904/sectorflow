@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>需給フロー ── 3レイヤーの絞り込み</title>
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex, nofollow">
+
+<!-- 単体版。器の CSS は share.html と同じものを持たせてある。
+     playbench に置くときは site.css が同じ役目をするので、この
+     <style> ブロックは要らない（demand.css と demand-app.js だけ）。
+
+     ★ この頁はデータを持たない。診断には銘柄コードが入るので、
+       public な置き場に同梱すると銘柄別データの再配布になる。
+       閲覧者が手元の JSON を読み込む作りにしてある。 -->
+<style>
+:root {
+  --paper: #000; --sheet: #0e0e0e; --ink: #f2f2f2; --ink-mid: #b5b5b5;
+  --ink-mute: #8c8c8c; --rule: #303030; --rule-soft: #1d1d1d;
+  --vermilion: #e8815f; --vermilion-dim: rgba(232,129,95,.16); --indigo: #82b4da;
+  --indigo-dim: rgba(130,180,218,.16);
+  --serif: "Hiragino Mincho ProN", "Yu Mincho", YuMincho, "Noto Serif JP", serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Noto Sans Mono", monospace;
+  --measure: 36rem; --sheet-w: 64rem;
+  --s1: .35rem; --s2: .7rem; --s3: 1.1rem; --s4: 1.7rem; --s5: 2.6rem; --s6: 4rem;
+}
+:root[data-theme="light"] {
+  --paper: #fff; --sheet: #fafafa; --ink: #141414; --ink-mid: #4a4a4a;
+  --ink-mute: #767676; --rule: #d6d6d6; --rule-soft: #e8e8e8;
+  --vermilion: #b03a24; --vermilion-dim: rgba(176,58,36,.13); --indigo: #2b4c6f;
+  --indigo-dim: rgba(43,76,111,.13);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--paper); }
+body {
+  margin: 0; color: var(--ink); background: var(--paper);
+  font-family: var(--serif); font-size: 16px; line-height: 1.85;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--vermilion); outline-offset: 3px; }
+.sheet { width: min(100% - 2.5rem, var(--sheet-w)); margin-inline: auto; }
+.band {
+  display: flex; align-items: baseline; gap: var(--s3);
+  border-bottom: 1px solid var(--rule); padding-bottom: var(--s2);
+  margin-block: var(--s5) var(--s3);
+}
+.band__t { font-size: 1.15rem; font-weight: normal; margin: 0; }
+.band__n { flex: 1; }
+.tag {
+  font-family: var(--mono); font-size: .68rem; letter-spacing: .16em;
+  text-transform: uppercase; color: var(--ink-mute);
+}
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.lead { max-width: var(--measure); font-size: 1.02rem; }
+p { max-width: var(--measure); }
+.blank { color: var(--ink-mute); font-size: .9rem; font-style: italic; }
+.btn {
+  display: inline-flex; align-items: center; gap: .4rem;
+  font-family: var(--mono); font-size: .76rem; letter-spacing: .08em;
+  color: var(--ink); background: none; border: 1px solid var(--rule);
+  padding: .4rem .9rem; cursor: pointer;
+}
+.btn:hover { border-color: var(--ink-mid); }
+.btn:disabled { opacity: .45; cursor: default; }
+.grid { border-collapse: collapse; width: 100%; }
+.grid th, .grid td {
+  border-bottom: 1px solid var(--rule-soft); padding: .35rem .5rem;
+  text-align: left; font-weight: normal; vertical-align: baseline;
+}
+.grid th { color: var(--ink-mute); font-family: var(--mono); font-size: .68rem; letter-spacing: .08em; }
+.grid__wrap { overflow-x: auto; }
+.grid__n { color: var(--ink); }
+.grid__by { color: var(--ink-mute); }
+.grid__foot { color: var(--ink-mute); font-size: .8rem; max-width: var(--measure); }
+.colophon { border-top: 1px solid var(--rule); margin-top: var(--s6); padding-block: var(--s4) var(--s6); }
+.colophon p { color: var(--ink-mute); font-size: .84rem; }
+.ctl {
+  font-family: var(--mono); font-size: .72rem; color: var(--ink-mid);
+  background: none; border: 1px solid var(--rule); padding: .25rem .6rem; cursor: pointer;
+}
+</style>
+<link rel="stylesheet" href="demand.css">
+</head>
+<body>
+
+<section class="sheet">
+  <div class="band">
+    <h2 class="band__t">需給フロー ── 3レイヤーの絞り込み</h2>
+    <span class="band__n"></span>
+    <span class="tag">demand flow</span>
+  </div>
+
+  <p class="lead">
+    信用取引の需給、海外投資家の売買動向、価格帯別出来高の3つを順に通して、
+    銘柄を「買い推奨・様子見・厳禁」に分けた結果を見る画面です。
+    絞り込みの過程がそのまま出るので、<b>0件になった日は、どの段で止まったのかが分かります。</b>
+  </p>
+
+  <div class="dm-warn">
+    <p class="dm-warn__t">★ これは儲けを増やす道具ではありません</p>
+    <p>
+      10年・87判断日のバックテストで効いていたのは<b>下振れのほう</b>です。
+      「−20% 以下になった割合」は6ヶ月で 診断B 7.98% / 診断A 10.66% / 診断C 14.04%、
+      年ごとに見ても 9/10 年で診断B が優れていました。
+    </p>
+    <p>
+      一方で<b>リターンの上乗せは主張できません。</b>診断B と診断A の中央値の差が
+      0 を挟まないのは3ヶ月だけで（+1.17%）、その3ヶ月は下振れのほうが有意になりません。
+      両方が同時に立つ保有期間がありません。エントリーの失敗を減らす道具として見てください。
+    </p>
+  </div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">データを読み込む</h2><span class="band__n"></span></div>
+  <div id="dm-load"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">判断日とゲート</h2><span class="band__n"></span></div>
+  <div id="dm-head"></div>
+</section>
+
+<section class="sheet">
+  <div class="band">
+    <h2 class="band__t">Layer 1 ── 業種の需給ストレス</h2>
+    <span class="band__n"></span>
+    <span class="tag">margin pressure</span>
+  </div>
+  <p>
+    信用買残から売残を引き、20日平均出来高で割った値を業種でまとめたものです。
+    単位は「何日分の出来高で買い残を捌けるか」で、<b>小さいほど需給が軽い</b>。
+    軽いほうから上位N業種だけが次の段へ進みます。
+  </p>
+  <div id="dm-l1"></div>
+</section>
+
+<section class="sheet">
+  <div class="band">
+    <h2 class="band__t">Layer 2 ── 海外投資家の週次フロー</h2>
+    <span class="band__n"></span>
+    <span class="tag">foreign flow</span>
+  </div>
+  <p>
+    投資部門別情報の「海外投資家」の差引（買い − 売り、単位は千円）です。
+    <b>直近N週が連続して買い越しでなければ、ここで止まります。</b>
+    週は集計週で並べ、公表日を併記しています ── 判断日の時点で読めていた週だけを出しています。
+  </p>
+  <div id="dm-l2"></div>
+</section>
+
+<section class="sheet">
+  <div class="band">
+    <h2 class="band__t">Layer 3 ── 銘柄ごとの診断</h2>
+    <span class="band__n"></span>
+    <span class="tag">volume profile</span>
+  </div>
+  <p>
+    過去1年の価格帯別出来高から、いちばん商いが重なった帯（POC）を出し、
+    いまの株価がその上にいるか下にいるかで分けます。
+    帯の上にいて、かつ信用買残が低水準なら診断B。帯の下なら診断C。
+  </p>
+  <div id="dm-l3tabs" class="dm-tabs"></div>
+  <div id="dm-l3"></div>
+</section>
+
+<section class="sheet">
+  <div class="band"><h2 class="band__t">この画面が言っていないこと</h2><span class="band__n"></span></div>
+  <p>
+    <b>診断B が値上がりするとは言っていません。</b>バックテストでリターンの上乗せは
+    確認できていません。減っているのは大きく負ける頻度のほうです。
+  </p>
+  <p>
+    <b>0件は異常ではありません。</b>海外投資家が3週連続で買い越している週は、
+    過去10年で19%しかありません。<b>ほとんどの週は何も出ないのが設計どおり</b>です。
+    データが取れていないのか、売り越しなのか、公表が足りないのかは上の「判断日とゲート」に出ます。
+  </p>
+  <p>
+    <b>POC は支持線ではありません。</b>過去に商いが集まった価格帯というだけで、
+    そこで反発する保証はありません。将来にわたって支持するという主張ではありません。
+  </p>
+  <p>
+    <b>売買のタイミングを指示していません。</b>判断日は信用残の公表後に置いていますが、
+    それは計算の基準日であって、その日に売買せよという意味ではありません。
+  </p>
+</section>
+
+<footer class="sheet colophon">
+  <p>
+    株価・信用残高・投資部門別情報は J-Quants API から取得したもの。
+    業種は各時点の TOPIX-17 区分を銘柄ごとに当てています。
+    投資部門別情報の市場区分は TokyoNagoya（東証＋名証）を使っています ──
+    2022-04 の市場区分見直しを跨いで途切れないのがこれだけのためです。
+    この頁は市場データを持ちません。読み込んだファイルは、あなたのブラウザから外に出ません。
+    投資助言ではありません。
+  </p>
+</footer>
+
+<script src="demand-app.js"></script>
+</body>
+</html>

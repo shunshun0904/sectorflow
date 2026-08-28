@@ -988,6 +988,13 @@ class ScreenResult:
     # 出さないと出力から区別できない。
     flow_source: str | None = None
 
+    # 画面用。**落ちたものも持つ。**
+    # top_sectors だけだと「9位と10位が僅差だったのか、大差だったのか」が
+    # 分からず、ゲートが閉じた日は何も残らない。絞り込みの過程が見えないと、
+    # 0件という結果を読む手がかりが無い。
+    sector_stress: list[dict] = field(default_factory=list)   # 全業種の順位
+    flow_weeks: list[dict] = field(default_factory=list)      # 海外投資家の週次
+
     @property
     def buy_codes(self) -> list[str]:
         return [v.code for v in self.buy]
@@ -995,6 +1002,38 @@ class ScreenResult:
     @property
     def avoid_codes(self) -> list[str]:
         return [v.code for v in self.avoid]
+
+    def to_payload(self, config: dict | None = None) -> dict:
+        """画面（web/demand.html）が読む形にする。
+
+        **銘柄コードを含む。** playbench は public なので、この出力を
+        あちらへ同梱してはいけない ── 頁のほうがファイルを読む作りに
+        してある（web/demand.html はデータを持たない）。
+        """
+        def rows(which):
+            f = self.to_frame(which)
+            if f.empty:
+                return []
+            f = f.replace({np.nan: None})
+            return f.to_dict("records")
+
+        return {
+            "generated": pd.Timestamp.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "as_of": None if self.as_of is None else self.as_of.strftime("%Y-%m-%d"),
+            "gate_open": bool(self.gate_open),
+            "foreign_streak": self.foreign_streak,
+            "top_sectors": [str(x) for x in self.top_sectors],
+            "note": self.note,
+            "flow_source": self.flow_source,
+            "sector_stress": self.sector_stress,
+            "flow_weeks": self.flow_weeks,
+            "counts": {"buy": len(self.buy), "avoid": len(self.avoid),
+                       "watch": len(self.watch)},
+            "buy": rows("buy"),
+            "avoid": rows("avoid"),
+            "watch": rows("watch"),
+            "config": config or {},
+        }
 
     def to_frame(self, which: str = "buy") -> pd.DataFrame:
         """買い推奨／厳禁／様子見を表にする。自動出力用。"""
@@ -1089,6 +1128,70 @@ class DemandFlowPipeline:
 
     # -- 3レイヤーを通す ----------------------------------------------------
 
+    # -- 画面用のスナップショット ------------------------------------------
+
+    def _stress_snapshot(self, stress: pd.DataFrame, when: pd.Timestamp,
+                         top: list[str]) -> list[dict]:
+        """判断日時点の全業種の需給ストレスを、順位つきで返す。
+
+        上位N業種だけでなく**全部**返す。9位と10位が僅差だったのか
+        大差だったのかは、絞り込みの結果だけを見ても分からない。
+        """
+        if stress is None or len(stress) == 0:
+            return []
+        at = (stress[_to_ns(stress[COL_DATE]) <= when]
+              .sort_values(COL_DATE)
+              .drop_duplicates(COL_SECTOR17, keep="last"))
+        if at.empty:
+            return []
+        # ストレスが低いほど「需給が軽い」＝上位（filter_top_sectors と同じ向き）
+        at = at.sort_values(COL_STRESS).reset_index(drop=True)
+        picked = set(map(str, top))
+        return [
+            {
+                "sector": str(r[COL_SECTOR17]),
+                "stress": None if pd.isna(r[COL_STRESS]) else float(r[COL_STRESS]),
+                "rank": i + 1,
+                "passed": str(r[COL_SECTOR17]) in picked,
+                "date": pd.Timestamp(r[COL_DATE]).strftime("%Y-%m-%d"),
+            }
+            for i, r in at.iterrows()
+        ]
+
+    def _flow_snapshot(self, flow: pd.DataFrame, when: pd.Timestamp,
+                       weeks: int = 26) -> list[dict]:
+        """判断日の時点で読めていた、海外投資家の週次差引を新しい順に返す。
+
+        判断日より後に公表された週は含めない ── 含めると画面が
+        「その日には見えなかったはずの週」を見せることになる。
+        """
+        if flow is None or len(flow) == 0:
+            return []
+        cfg = self.analyzer.sector_config
+        f = flow.copy()
+        f[COL_DATE] = _to_ns(f[COL_DATE])
+        f = f[f[COL_SECTION].astype(str) == cfg.foreign_section]
+        f = f.dropna(subset=[COL_DATE, COL_NET_BUY])
+        if f.empty:
+            return []
+        f["_available_from"] = _flow_available_from(f, cfg.flow_publication_lag_days)
+        f = f[f["_available_from"] <= when]
+        if f.empty:
+            return []
+        f = (f.sort_values("_available_from")
+               .drop_duplicates(COL_DATE, keep="last")
+               .sort_values(COL_DATE)
+               .tail(weeks))
+        return [
+            {
+                "week_end": pd.Timestamp(r[COL_DATE]).strftime("%Y-%m-%d"),
+                "available_from": pd.Timestamp(r["_available_from"]).strftime("%Y-%m-%d"),
+                "net": float(r[COL_NET_BUY]),
+                "buying": bool(r[COL_NET_BUY] > cfg.min_foreign_net_buying),
+            }
+            for _, r in f.iterrows()
+        ]
+
     def run(
         self,
         prices: pd.DataFrame,
@@ -1145,6 +1248,10 @@ class DemandFlowPipeline:
 
         result = ScreenResult(as_of=when, top_sectors=top, foreign_streak=streak,
                               gate_open=bool(top))
+        # 画面用の内訳。ゲートが閉じていても埋める ── 閉じた日ほど
+        # 「なぜ閉じたか」を見たいので、ここで早期 return の前に置く。
+        result.sector_stress = self._stress_snapshot(stress, when, top)
+        result.flow_weeks = self._flow_snapshot(flow, when)
         if not top:
             cfg = self.analyzer.sector_config
             if cfg.foreign_gate:
@@ -1971,6 +2078,9 @@ def main(argv=None) -> int:
                          "Date はどちらでも集計週")
     sc.add_argument("--out", default=None, help="買い推奨リストの CSV 出力先")
     sc.add_argument("--out-all", default=None, help="全診断の CSV 出力先")
+    sc.add_argument("--out-json", default=None,
+                    help="画面（web/demand.html）が読む JSON の出力先。"
+                         "銘柄コードを含むので public に置かないこと")
 
     args = ap.parse_args(argv)
 
@@ -1997,6 +2107,18 @@ def main(argv=None) -> int:
         Path(args.out_all).parent.mkdir(parents=True, exist_ok=True)
         result.to_frame("all").to_csv(args.out_all, index=False)
         written.append(f"全診断: {args.out_all}")
+    if args.out_json:
+        import json as _json
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        payload = result.to_payload(config={
+            "top_n": args.top_n, "weeks": args.weeks, "lookback": args.lookback,
+            "bin_size": bin_size, "n_bins": args.n_bins,
+            "weighting": args.weighting, "market": args.market,
+            "date_basis": args.date_basis, "no_gate": bool(args.no_gate),
+        })
+        with open(args.out_json, "w", encoding="utf-8") as fh:
+            _json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+        written.append(f"画面用 JSON: {args.out_json}")
 
     try:
         print(result.summary())

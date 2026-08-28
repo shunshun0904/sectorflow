@@ -397,6 +397,10 @@ jobs:
           set -euo pipefail
           OUT="${ROOT}/processed/demand_flow_buy.csv"
           ALL="${ROOT}/processed/demand_flow_all.csv"
+          # web/demand.html が読む JSON。Layer 1 の全業種の順位と
+          # Layer 2 の週次フローが入る（CSV は診断結果しか持たない）。
+          # ★ 銘柄コードを含むので playbench には配らない。
+          JSON="${ROOT}/processed/demand_flow.json"
 
           # --years は渡さない。lookback と信用残の52週から逆算する
           # 既定に任せる（1月に人が直す作業を復活させない）。
@@ -412,6 +416,7 @@ jobs:
           # 「買い越しが確認できない」＝買い推奨が永久に0件になる。
           python -u python/demand_flow.py screen \
             --root "${ROOT}" --out "${OUT}" --out-all "${ALL}" \
+            --out-json "${JSON}" \
             | tee /tmp/screen.log
 
           {
@@ -495,5 +500,6 @@ jobs:
           path: |
             data/jquants/processed/demand_flow_buy.csv
             data/jquants/processed/demand_flow_all.csv
+            data/jquants/processed/demand_flow.json
           if-no-files-found: ignore
           retention-days: 30
