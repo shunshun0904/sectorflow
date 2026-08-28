@@ -728,10 +728,25 @@ try:
     ok("JSON も ROOT/processed/ に書く",
        "${ROOT}/processed/demand_flow.json" in cmd)
 
-    # 買い推奨も画面用 JSON も playbench に配らない。どちらも銘柄コードを持つ。
-    # 前方一致で見ているので demand_flow_buy.csv も demand_flow.json も掛かる
+    # playbench へ何を配るか。
+    #
+    # ★ demand_flow.json は 2026-08-28 から配っている（所有者の判断）。
+    #   銘柄コードと終値を public に置くことになるので、増減は意図した
+    #   ときだけであってほしい。ここで一覧を固定しておく。
     dist = by_name.get("playbench へ配る", {}).get("run", "")
-    ok("買い推奨を playbench に配っていない", "demand_flow" not in dist)
+    ok("画面のデータを playbench に配っている",
+       "share_sector17.json" in dist and "demand_flow.json" in dist)
+    # CSV は配らない。JSON と同じ中身だが、頁は読まないので置く理由が無い
+    ok("CSV は playbench に配っていない",
+       "demand_flow_buy.csv" not in dist and "demand_flow_all.csv" not in dist,
+       "頁が読まないものを public に増やさない")
+
+    # 配布はスクリーニングより後。前にあると、その回の診断ではなく
+    # 前回のものを配ることになる（例外は出ず、1週遅れるだけ）
+    dist_i = names.index("playbench へ配る") if "playbench へ配る" in names else -1
+    ok("配布はスクリーニングより後にある",
+       dist_i > names.index(scr) if scr in names and dist_i >= 0 else False,
+       f"{names.index(scr) if scr in names else '?'} < {dist_i}")
 
     # artifact は private のときだけ
     art = by_name.get("買い推奨リストを artifact にも出す", {})

@@ -7,7 +7,7 @@
     "test": "node test/engine-check.js && node test/demand-check.js && python3 test/fetch-check.py && python3 test/test_demand_flow.py && python3 test/test_demand_flow_backtest.py",
     "test:engine": "node test/engine-check.js",
     "test:demand-page": "node test/demand-check.js",
-    "test:demand-public": "PB_NO_DATA=1 node test/demand-check.js",
+    "test:demand-nodata": "PB_NO_DATA=1 node test/demand-check.js",
     "test:fetch": "python3 test/fetch-check.py",
     "test:demand": "python3 test/test_demand_flow.py",
     "test:backtest": "python3 test/test_demand_flow_backtest.py",

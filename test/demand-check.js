@@ -140,20 +140,19 @@ const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
                   { waitUntil: 'networkidle' });
 
   /* ══════════════════════════════════════════════════════════════════ */
-  head('1. 配備先に置いてよいものだけが置いてあるか');
+  head('1. データがあってもなくても壊れないこと');
 
-  /* 守りたいのは「コードに fetch が無いこと」ではなく、
-     **配備先に診断データが置かれていないこと**。
+  /* 頁は data/demand_flow.json があれば自動で読み、無ければファイル選択に
+     落ちる。どちらの配備でも壊れないことを見る。
 
-     頁は data/demand_flow.json があれば自動で読む。ローカルや認証の
-     掛かった配備先ではそれが要るが、public な配備先に置くと、頁を
-     見られる人は誰でも 390銘柄ぶんの銘柄コードと終値を取得できる。
-     静的な頁が fetch する URL は必ずそうなる ── 鍵を頁に埋めても
-     鍵にならないので、置かないことでしか守れない。
+     ★ この JSON は 390銘柄ぶんの銘柄コードと終値（J-Quants の生の値）を
+       持つ。2026-08-28、所有者の判断で public な playbench にも置く
+       ことになった（金額を落とした版を配る案は採らなかった）。
+       したがって「公開の配備には置かない」という不変条件は、
+       もう成り立たない。
 
-     既定は置いてあるかどうかで判断する（手元で JSON を作ると npm test が
-     赤くなる、では続かない）。**公開の配備に対しては PB_NO_DATA=1 を渡し、
-     置かれていないことを明示的に要求する。** playbench 側はこちらで見る。 */
+       PB_NO_DATA=1 は残してある ── 方針を戻すときに、置かれていないことを
+       機械で確かめる口が要るため。 */
   const dataFiles = fs.existsSync(path.join(ROOT, 'data'))
     ? fs.readdirSync(path.join(ROOT, 'data')).filter(f => /^demand_flow.*\.json$/.test(f))
     : [];
@@ -163,7 +162,7 @@ const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
     ok('公開の配備に診断データが置かれていない', dataFiles.length === 0,
        dataFiles.join(' / ') + ' ── 置くと銘柄コードと終値が誰でも取れる');
   } else if (dataOk) {
-    ok('診断データが置いてある（この配備は認証の内側）', dataFiles.length > 0,
+    ok('診断データが置いてある（自動で読む配備）', dataFiles.length > 0,
        dataFiles.join(' / ') || ('無し ── ' + ROOT + '/data/ を見た'));
   } else {
     ok('診断データは置かれていない（読み込み式で動く配備）', dataFiles.length === 0);
@@ -181,7 +180,11 @@ const text = (page, sel) => page.$eval(sel, n => n.innerText).catch(() => '');
     /* 置いてあるなら、何も操作せずに描けていること（アップロード不要） */
     const st0 = await text(page, '#dm-state');
     ok('置いてあるデータを自動で読む', /判断日/.test(st0), st0);
-    ok('操作なしで表が出る', (await page.$$('#dm-l3 tbody tr')).length > 0);
+    /* Layer 1 の順位はゲートの開閉によらず必ず出る。
+       Layer 3 の行数で見ると、ゲートが閉じた日（＝ほとんどの週）に
+       赤くなってしまう ── 0件はこの系の正常な状態である。 */
+    ok('操作なしで Layer 1 が描かれる',
+       (await page.$$('#dm-l1 tbody tr')).length > 0);
   } else {
     /* 無い配備では、自動読み込みが 404 になっても壊れず、
        ファイル選択に落ちること。public 側はこれが正常な状態 */
