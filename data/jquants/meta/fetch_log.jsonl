@@ -193,3 +193,4 @@
 {"ts": "2026-09-18T15:22:10", "dataset": "sector_turnover", "as_of": true, "append": true, "new_days": 1, "shape": [2454, 17], "path": "data/jquants/interim/sector_turnover_sector17.parquet"}
 {"ts": "2026-09-24T16:04:00", "dataset": "daily_quotes", "year": 2026, "month": 9, "rows": 4450, "path": "data/jquants/raw/daily_quotes/year=2026/2026-09.parquet"}
 {"ts": "2026-09-24T16:04:02", "dataset": "sector_turnover", "as_of": true, "append": true, "new_days": 1, "shape": [2455, 17], "path": "data/jquants/interim/sector_turnover_sector17.parquet"}
+{"ts": "2026-09-24T17:38:56", "dataset": "master", "rows": 497052, "path": "data/jquants/raw/master/master_changelog.parquet"}
