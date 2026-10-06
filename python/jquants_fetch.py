@@ -1514,6 +1514,13 @@ def export_extras_csv(root: str | Path, out: str | Path, kind: str) -> Path:
     kind="margin_short" 信用売残（円）。同 ShrtVolVal
     kind="short_ratio"  空売り比率（0〜1）。金額ベースで
                         (規制あり + 規制なし) / 総売り金額
+    kind="short_market" 市場全体の 空売り金額 / 総売り金額（2列・円）。
+                        6-1c で空売り比率を残差化する市場因子に使う。
+                        比率ではなく分子と分母を別々に出す ── 市場の比率は
+                        業種比率の単純平均ではなく Σ空売り ÷ Σ売り である。
+                        単純平均を市場因子にすると、同じ窓の OLS β の合計が
+                        ちょうど業種数になり、残差の業種合計が毎日 0 になって
+                        VAR が特異になる（実際になった）
 
     どれも売買代金パネルと同じ形（1列目が日付、2列目以降が業種）にして
     返すので、そのまま web/flow-engine.js の parseCsv に渡せる。
@@ -1537,20 +1544,32 @@ def export_extras_csv(root: str | Path, out: str | Path, kind: str) -> Path:
         num = sr["ShrtWithResVa"] + sr["ShrtNoResVa"]
         den = sr["SellExShortVa"] + num
         panel = (num / den)
+    elif kind == "short_market":
+        src = paths["interim"] / "sector_short_ratio_sector17.parquet"
+        if not src.exists():
+            raise FileNotFoundError(f"{src} がありません。先に extras-panel を回してください。")
+        sr = pd.read_parquet(src)
+        num = (sr["ShrtWithResVa"] + sr["ShrtNoResVa"]).sum(axis=1)
+        den = (sr["SellExShortVa"] + sr["ShrtWithResVa"] + sr["ShrtNoResVa"]).sum(axis=1)
+        panel = pd.DataFrame({"short": num, "total": den})
     else:
-        raise ValueError(f"kind は margin_long / margin_short / short_ratio。渡されたのは {kind}")
+        raise ValueError("kind は margin_long / margin_short / short_ratio / short_market。"
+                         f"渡されたのは {kind}")
 
     # 業種コードを数値順に並べる。文字列順だと 1, 10, 11, ... になる
-    try:
-        panel = panel[sorted(panel.columns, key=lambda c: int(str(c)))]
-    except ValueError:
-        panel = panel[sorted(panel.columns, key=str)]
+    # short_market は業種ではないので並べ替えない（short, total の順で出す）
+    if kind != "short_market":
+        try:
+            panel = panel[sorted(panel.columns, key=lambda c: int(str(c)))]
+        except ValueError:
+            panel = panel[sorted(panel.columns, key=str)]
 
     panel.index = pd.to_datetime(panel.index).strftime("%Y-%m-%d")
     panel.index.name = "date"
     out = Path(out).expanduser()
     panel.to_csv(out, encoding="utf-8")
-    print(f"  -> {out}  ({panel.shape[0]}行 × {panel.shape[1]}業種, kind={kind})")
+    unit = "列" if kind == "short_market" else "業種"
+    print(f"  -> {out}  ({panel.shape[0]}行 × {panel.shape[1]}{unit}, kind={kind})")
     return out
 
 
@@ -1809,7 +1828,8 @@ def main(argv=None) -> int:
     p6.add_argument("--root", required=True)
     p6.add_argument("--out", required=True)
     p6.add_argument("--kind", default="turnover",
-                    choices=["turnover", "margin_long", "margin_short", "short_ratio"],
+                    choices=["turnover", "margin_long", "margin_short", "short_ratio",
+                             "short_market"],
                     help="turnover は売買代金パネル。ほかはフェーズ6の突合用")
     p6.add_argument("--sector", default="sector17")
 

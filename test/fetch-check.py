@@ -550,6 +550,21 @@ with tempfile.TemporaryDirectory() as td:
     ok("空売り比率は (規制あり+規制なし)/総売り金額",
        abs(float(first[1]) - 0.4) < 1e-9, f"{float(first[1]):.4f}")
 
+    # 6-1c の市場因子。業種比率の単純平均ではなく Σ空売り ÷ Σ売り にするため、
+    # 比率ではなく分子と分母を別々に出す（単純平均を市場因子にすると、同じ窓の
+    # OLS β の合計が業種数になり、残差の業種合計が毎日 0 になって VAR が特異になる）
+    out3 = root / "short_market.csv"
+    J.export_extras_csv(root, out3, "short_market")
+    lines3 = out3.read_text(encoding="utf-8").split("\n")
+    ok("市場空売り CSV は date,short,total の3列（業種順に並べ替えない）",
+       lines3[0].strip() == "date,short,total", lines3[0].strip())
+    row3 = lines3[1].split(",")
+    # 空売り (3e8+1e8) + (4e8+1e8) = 9e8、総売り (6e8+3e8+1e8) + (5e8+4e8+1e8) = 2e9
+    ok("市場の空売り金額は業種の和",
+       abs(float(row3[1]) - 9e8) < 1e-3, f"{float(row3[1]):.4g}")
+    ok("市場の総売り金額は業種の和",
+       abs(float(row3[2]) - 2e9) < 1e-3, f"{float(row3[2]):.4g}")
+
     try:
         J.export_extras_csv(root, root / "x.csv", "でたらめ")
         ok("知らない kind は断る", False)
