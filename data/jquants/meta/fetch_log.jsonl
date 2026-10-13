@@ -221,3 +221,5 @@
 {"ts": "2026-10-08T19:06:51", "dataset": "investor_type", "year": 2026, "rows": 56, "path": "data/jquants/raw/investor_type/year=2026/2026.parquet"}
 {"ts": "2026-10-09T17:40:13", "dataset": "daily_quotes", "year": 2026, "month": 10, "rows": 4440, "path": "data/jquants/raw/daily_quotes/year=2026/2026-10.parquet"}
 {"ts": "2026-10-09T17:40:14", "dataset": "sector_turnover", "as_of": true, "append": true, "new_days": 1, "shape": [2466, 17], "path": "data/jquants/interim/sector_turnover_sector17.parquet"}
+{"ts": "2026-10-13T18:37:50", "dataset": "daily_quotes", "year": 2026, "month": 10, "rows": 4440, "path": "data/jquants/raw/daily_quotes/year=2026/2026-10.parquet"}
+{"ts": "2026-10-13T18:37:51", "dataset": "sector_turnover", "as_of": true, "append": true, "new_days": 1, "shape": [2467, 17], "path": "data/jquants/interim/sector_turnover_sector17.parquet"}
